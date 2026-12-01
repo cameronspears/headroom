@@ -56,12 +56,21 @@ public final class Governor {
 
     static let heavyBytes: UInt64 = 150 << 20
     public static func defaultReserve(_ total: UInt64) -> UInt64 { max(1 << 30, total / 16) }
-    /// What admission plans with: memory that's truly free or instantly droppable. Strict on purpose;
-    /// starvation is prevented by maxWait and by always letting a lone big job run.
-    public static func plannable(_ s: MemoryStatus) -> UInt64 { s.availableBytes }
+    /// The one rule for how much memory new jobs may take, shared by the watcher, `headroom run` and the hook.
+    /// 80% of what's truly free: using all of it still makes macOS push other apps out (measured: 2.5 GB/min
+    /// of other apps' swap). Minus anything macOS has squeezed out of other apps since `squeezedSince`'s
+    /// baseline, because that memory appeared by pushing someone else out, not by being freed.
+    /// Starvation is prevented elsewhere: a lone big job always runs, and nothing waits over 2 minutes.
+    public static func plannable(_ s: MemoryStatus, squeezedSince: UInt64 = 0) -> Int64 {
+        Int64(s.availableBytes) * 4 / 5 - Int64(squeezedSince)
+    }
+    /// Where learning, locks and batch status live. HEADROOM_STATE_DIR overrides it, so tests run
+    /// in a private folder and never touch what Headroom has learned about real work.
+    /// The real app (default state folder), as opposed to a test copy with HEADROOM_STATE_DIR set.
+    static let isRealApp = ProcessInfo.processInfo.environment["HEADROOM_STATE_DIR"] == nil
     public static let stateDir: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Headroom")
+        let dir = ProcessInfo.processInfo.environment["HEADROOM_STATE_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Headroom")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
@@ -75,6 +84,7 @@ public final class Governor {
         let name: String; let signature: String
         /// A helper an app started for itself (browser tabs, renderers). Never ours to pause.
         let isApp: Bool
+        var isProofJob: Bool { ([path] + args).contains { $0.contains("/headroom-proof.") } }
     }
     private var cache: [Key: Details] = [:]
     private var lastProgress = Date()
@@ -163,6 +173,7 @@ public final class Governor {
     }
 
     private var lastResume = Date.distantPast
+    private var squeezedAtStart: UInt64?
     private var lastSwapouts: UInt64?
     private var brakeUntil = Date.distantPast
 
@@ -174,7 +185,10 @@ public final class Governor {
         let swapping = lastSwapouts.map { status.swapouts > $0 + 64 } ?? false
         lastSwapouts = status.swapouts
         if swapping { brakeUntil = now.addingTimeInterval(3) }
-        var budget = Int64(status.availableBytes) - reserve
+        // Squeezing is counted from when big jobs started running; the baseline resets when none are.
+        if squeezedAtStart == nil || !running.contains(where: isHeavy) { squeezedAtStart = status.squeezedBytes }
+        let squeezed = status.squeezedBytes > squeezedAtStart! ? status.squeezedBytes - squeezedAtStart! : 0
+        var budget = Self.plannable(status, squeezedSince: squeezed) - reserve
             - running.filter { !bornPids.contains($0.pid) }.reduce(0) { $0 + expectedGrowth($1, now: now) }
         let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
         var coresUsed = running.filter { isHeavy($0) && !bornPids.contains($0.pid) }
@@ -344,7 +358,8 @@ public final class Governor {
 
         let now = Date()
         var result: [Lite] = []
-        for (pid, i) in info where pid != me && !isAgent(pid, i) && !underRunner(pid) {
+        for (pid, i) in info where pid != me && !isAgent(pid, i) && !underRunner(pid)
+            && !(Self.isRealApp && details(pid, i).isProofJob) { // keep proof jobs out of real learning, but never hide them from the watcher under test
             let pgid = Int32(i.pbi_pgid)
             if let parent = info[Int32(i.pbi_ppid)], details(Int32(i.pbi_ppid), parent).isApp { continue }
             if details(pid, i).isApp, i.pbi_ppid == 1 { continue } // an app you opened

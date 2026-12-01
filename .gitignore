@@ -5,3 +5,4 @@ bench/*.log
 *.log
 .DS_Store
 .swiftpm/
+bench/cpujob

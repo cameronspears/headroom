@@ -15,8 +15,7 @@ var keep: [DispatchSourceSignal] = []
 func hookNote(command: String, status: MemoryStatus) -> String? {
     let reserve = Governor.defaultReserve(status.totalBytes)
     // Same strict figure the governor plans with, so the advice matches what it will allow.
-    let room = Governor.plannable(status)
-    let spare = room > reserve ? room - reserve : 0
+    let spare = UInt64(max(0, Governor.plannable(status) - Int64(reserve)))
     let words = Set(command.split(whereSeparator: { " /;&|()\"'\n".contains($0) }).map { $0.lowercased() })
     let heavy = Profiles().all.filter { p in
         p.peak >= 500 << 20 && words.contains(p.signature.split(separator: " ").last.map { String($0).lowercased() } ?? "")

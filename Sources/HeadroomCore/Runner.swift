@@ -39,6 +39,8 @@ public final class Runner {
     private var exploring: [String: (k: Int, finishedAt: Int)] = [:]
     private var explored: Set<String> = []
     private var lastSwapouts: UInt64?
+    /// How much macOS had squeezed out of apps when this wave of jobs began.
+    private var squeezedAtStart: UInt64?
     private var brakeUntil = Date.distantPast
     private let started = Date()
     private let cores = ProcessInfo.processInfo.activeProcessorCount
@@ -90,7 +92,7 @@ public final class Runner {
         if let c = profiles.cores(sig) { facts.append(String(format: "%.1f cores", c)) }
         if let s = profiles.seconds(sig) { facts.append(Runner.duration(s)) }
         // What memory allows right now, not just what's fastest in theory.
-        let room = Int64(MemoryStatus.read().availableBytes) - Int64(reserve) - Int64(Runner.reservedByOthers())
+        let room = Governor.plannable(MemoryStatus.read()) - Int64(reserve) - Int64(Runner.reservedByOthers())
         let fits = max(1, Int(room / max(Int64(peak), 1)))
         let fastest = target(sig, same: [], explore: false)
         let k = min(fastest, fits, n)
@@ -108,7 +110,18 @@ public final class Runner {
         lastSwapouts = status.swapouts
         guard now > brakeUntil else { return }
 
-        var room = Int64(status.availableBytes) - Int64(reserve) - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
+        // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
+        // the cost onto them. Count it against the room. The baseline resets whenever nothing is running.
+        if running.isEmpty || squeezedAtStart == nil { squeezedAtStart = status.squeezedBytes }
+        let squeezedSince = status.squeezedBytes > (squeezedAtStart ?? 0) ? status.squeezedBytes - (squeezedAtStart ?? 0) : 0
+        guard !pending.isEmpty else { return }
+        // One batch decides at a time, and publishes what it took before letting the next decide.
+        // Without this, two batches starting together both see the same free memory and both take it.
+        let lock = open(Governor.stateDir.appendingPathComponent("admission.lock").path, O_CREAT | O_RDWR, 0o644)
+        flock(lock, LOCK_EX)
+        defer { writeStatus(); flock(lock, LOCK_UN); close(lock) }
+        var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
+            - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
         while let idx = pending.first {
             let sig = signatures[idx]
             let same = running.values.filter { $0.signature == sig }
@@ -137,14 +150,16 @@ public final class Runner {
             return max(1, Int((Double(cores) / max(c, 0.5)).rounded()))
         }
         let remaining = pending.filter { signatures[$0] == sig }.count + same.count
+        // Once per batch, try the neighbour with the fewest measurements, until each has 3.
+        // On a busy Mac a single timing is noise; a few let the real winner show.
         if explore, !explored.contains(sig) {
-            for k in [best + 1, best - 1] where k >= 1 && speeds[k] == nil && remaining >= k {
+            explored.insert(sig)
+            let candidates = [best + 1, best - 1].filter { $0 >= 1 && remaining >= $0 && (speeds[$0]?.runs ?? 0) < 3 }
+            if let k = candidates.min(by: { (speeds[$0]?.runs ?? 0) < (speeds[$1]?.runs ?? 0) }) {
                 exploring[sig] = (k, done)
-                explored.insert(sig)
                 say("trying \(k) at a time to see if it's faster than \(best)")
                 return k
             }
-            explored.insert(sig)
         }
         return best
     }
@@ -193,7 +208,7 @@ public final class Runner {
                 let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall)
                 profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall)
-                say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak))")
+                say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak)), \(usage.ru_majflt) pages read back from disk")
             } else {
                 failed += 1
                 say("[\(job.index + 1)/\(commands.count)] failed (exit \(code)). Log: \(logDir.appendingPathComponent("job-\(job.index + 1).log").path)")

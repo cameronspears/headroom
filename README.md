@@ -25,7 +25,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 
 ## Status
 
-Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use. **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on. Those rules are fixed (see [what it will never do](#what-it-will-never-do)), and watch mode is how you check that on your Mac before trusting it.
+Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use, and every claim has a passing check (see [proof](#proof)). **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on. Those rules are fixed (see [what it will never do](#what-it-will-never-do)), and watch mode is how you check that on your Mac before trusting it.
 
 ## Install
 
@@ -140,23 +140,36 @@ Pausing uses `SIGSTOP`, and resuming uses `SIGCONT`. Resuming happens oldest fir
 - **Leave anything frozen.** Quitting, turning off full control, or a crash releases every waiting job. On restart, Headroom releases anything a crashed copy left paused. If jobs are waiting when you choose Quit, it asks first, because releasing them all at once can itself cause swapping.
 - **Touch apps you opened, or other users' processes.** No admin rights, no kernel extensions.
 
-## How well it works
+## Proof
 
-The test: 8 jobs at once, each filling 1.5 GB with data that can't be compressed (the worst case for memory), on a 16 GB M4 MacBook Air. A safety cutoff stops each run if 2 GB has been written to swap.
+`bench/prove.sh` checks every claim above with a pass or fail, on your own Mac. It's safe by design: it never deliberately overloads memory, every test is sized so it would still fit even if Headroom did nothing, it won't start on a busy Mac, and a watchdog stops everything if 1 GB gets written to swap. It runs in a private folder, so it never touches what Headroom has learned about your real work.
 
-| | Result | Written to swap |
-|---|---|---|
-| No Headroom | Cut off after 5 seconds, nowhere near done | 2,173 MB |
-| Headroom, first time | All 8 finished | 155 MB |
-| Headroom, after learning | All 8 finished | 0 MB |
+Results on a 16 GB M4 MacBook Air with several other agent sessions running:
 
-These numbers come from a development build of the watcher. Later tests of `headroom run` on a Mac already using nearly all its memory confirmed it runs heavy jobs one at a time when that's all that fits, but no scheduler can avoid swap when less memory is free than one job needs. Results depend heavily on what else your Mac is running: on a Mac already using most of its memory, runs since then have been inconclusive. Run the test yourself:
+| Check | Result |
+|---|---|
+| 1. `headroom run` doesn't swap | 16 jobs of 1.4 GB: they read 69 and 54 pages back from disk, out of 90,432 per job |
+| 2. It learns job sizes | Planned 1,434 MB per job; the true peak was 1,434 MB |
+| 3. It stays within its budget | Peaked at 2.8 GB, under the 3.4 GB allowed |
+| 4. Two batches don't double-book | 8 of 8 jobs finished within the shared budget |
+| 5. It finds the fastest batch size | Chose 6 at a time, the best of 1, 2, 3, 4 and 6 measured 3 times each in shuffled order |
+| 6a. Watch mode pauses nothing | 0 paused |
+| 6b. Small jobs are never paused | 0 of 8 paused |
+| 6c. Big jobs that don't fit wait | 8 jobs needing 8.4 GB with 4.4 GB to plan into: up to 3 waited, all finished, 8 pages read back, 0 MB swapped, longest wait 1 s |
+| 7. A crash never leaves jobs frozen | After a hard crash, the next copy released every waiting job |
+| 8. The hook speaks only when it matters | Silent on ordinary commands, advice on parallel launches |
+
+For comparison, starting the same 8 jobs of check 1 all at once pushed the Mac's swap to about 25 GB a minute within seconds. The proof no longer does that, because doing it repeatedly crashed the test Mac.
 
 ```sh
+swift build -c release
 swiftc -O bench/hogjob.swift -o bench/hogjob
-bench/run.sh 8 1.5 "no headroom"
-GOVERN=bench/governed.log bench/run.sh 8 1.5 "with headroom"
+swiftc -O bench/cpujob.swift -o bench/cpujob
+bench/prove.sh          # all checks, about 20 minutes
+bench/prove.sh 6 8      # only some sections
 ```
+
+On a quiet Mac, some checks report SKIP: when there's room for everything, there's nothing for Headroom to hold back, and the proof says so instead of passing.
 
 ## Limits
 

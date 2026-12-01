@@ -22,6 +22,9 @@ public struct MemoryStatus: Codable {
     public let availableBytes: UInt64
     /// Running count of pages ever written to swap. Any increase means swapping is happening right now.
     public let swapouts: UInt64
+    /// Memory macOS has taken from apps by compressing or swapping them. When this grows, "free" memory
+    /// that appears was squeezed out of someone else, not freed.
+    public let squeezedBytes: UInt64
     public let pressure: Pressure
 
     public var headroomFraction: Double { Double(headroomBytes) / Double(totalBytes) }
@@ -48,6 +51,7 @@ public struct MemoryStatus: Codable {
             compressedBytes: UInt64(vm.compressor_page_count) * page,
             availableBytes: UInt64(vm.free_count + vm.speculative_count + vm.purgeable_count + vm.external_page_count) * page,
             swapouts: vm.swapouts,
+            squeezedBytes: (vm.total_uncompressed_pages_in_compressor + vm.swapouts) * page,
             pressure: rawPressure >= 4 ? .critical : rawPressure >= 2 ? .warning : .normal
         )
     }
