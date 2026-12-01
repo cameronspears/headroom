@@ -17,8 +17,10 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     // Same strict figure the governor plans with, so the advice matches what it will allow.
     let spare = UInt64(max(0, Governor.plannable(status) - Int64(reserve)))
     let words = Set(command.split(whereSeparator: { " /;&|()\"'\n".contains($0) }).map { $0.lowercased() })
+    // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
+    // nothing about this command. Only specific programs or scripts get a size note.
     let heavy = Profiles().all.filter { p in
-        p.peak >= 500 << 20 && words.contains(p.signature.split(separator: " ").last.map { String($0).lowercased() } ?? "")
+        p.peak >= 500 << 20 && !Governor.isGenericName(p.signature) && words.contains(p.signature.split(separator: " ").last.map { String($0).lowercased() } ?? "")
     }
     var lines: [String] = []
     // Only when macOS itself says memory is under pressure; a busy Mac is often low on truly free

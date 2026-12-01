@@ -112,13 +112,11 @@ public final class Governor {
         status = MemoryStatus.read()
         let now = Date()
         var next: [Int32: Job] = [:]
-        var born: [Job] = []
         for lite in scanManaged() {
             var job: Job
             if let old = jobs[lite.pid], old.started == lite.started, old.signature == lite.signature { job = old } else {
                 job = Job(pid: lite.pid, started: lite.started, name: lite.name, signature: lite.signature)
                 setpriority(PRIO_PROCESS, id_t(lite.pid), 5) // let your own apps win the CPU
-                born.append(job)
             }
             sample(&job, now: now)
             next[lite.pid] = job
@@ -137,7 +135,7 @@ public final class Governor {
         profiles.saveIfNeeded()
         jobs = next
         if jobs.values.contains(where: { $0.state == .running && $0.cpuCores > 0.1 }) { lastProgress = now }
-        decide(now: now, born: born.sorted { $0.started < $1.started })
+        decide(now: now)
     }
 
     static let growing = Double(20 << 20)   // bytes/s: still allocating
@@ -146,40 +144,35 @@ public final class Governor {
     static let pauseMin: UInt64 = 256 << 20
     /// The longest any job waits. After this it's let back in, so nothing can starve.
     static let maxWait: TimeInterval = 120
-    /// One line for everything: what counts as big, what can wait, what counts as running.
-    /// Well above CLI tools (~100 MB), low enough that waiting copies don't hold much.
-    static var provenHeavy: UInt64 { pauseMin }
-
     /// A job has "settled" once it has run a second and stopped growing. Its size is then a good guess.
     func settled(_ j: Job, now: Date) -> Bool {
         now.timeIntervalSince1970 - j.started > 1 && j.growthPerSec < Self.growing
     }
 
-    /// Expected peak memory: learned from past runs, or from a settled copy running right now.
+    // The watcher judges only what each job is using right now. It never acts on learned sizes:
+    // one program name covers wildly different work (`node` runs a 5 MB script one minute and an
+    // 865 MB build the next), so a past peak can't say whether this copy is big. Learned sizes are
+    // only trusted inside `headroom run`, where the exact command is known.
+
+    /// Expected size of a job, from a copy of the same program that is running now and has settled.
     func estimate(_ j: Job, now: Date) -> UInt64? {
-        if let p = profiles.peak(j.signature) { return p }
         let peers = jobs.values.filter { $0.signature == j.signature && $0.state == .running && settled($0, now: now) }
         return peers.map(\.peak).max().map { $0 + $0 / 5 }
     }
 
-    /// How much more memory a running job is still expected to take.
-    func expectedGrowth(_ j: Job, now: Date) -> Int64 {
-        if let est = estimate(j, now: now) { return max(0, Int64(est) - Int64(j.footprint)) }
-        return Int64(max(0, j.growthPerSec)) // unknown: about one more second at its current pace
-    }
+    /// How much more memory a running job is still expected to take: about 2 more seconds at its current pace.
+    func expectedGrowth(_ j: Job, now: Date) -> Int64 { Int64(max(0, j.growthPerSec) * 2) }
 
-    func isHeavy(_ j: Job) -> Bool {
-        j.footprint >= Self.pauseMin || (profiles.peak(j.signature) ?? 0) >= Self.pauseMin
-    }
+    /// Big means big right now. Nothing smaller is ever paused, whatever its name has done before.
+    func isHeavy(_ j: Job) -> Bool { j.footprint >= Self.pauseMin }
 
     private var lastResume = Date.distantPast
     private var squeezedAtStart: UInt64?
     private var lastSwapouts: UInt64?
     private var brakeUntil = Date.distantPast
 
-    private func decide(now: Date, born: [Job]) {
+    private func decide(now: Date) {
         let reserve = Int64(reserveBytes)
-        let bornPids = Set(born.map(\.pid))
         var running: [Job] { jobs.values.filter { $0.state == .running }.sorted { $0.started < $1.started } }
         // Hard evidence beats any forecast: if pages are being written to swap right now, brake.
         let swapping = lastSwapouts.map { status.swapouts > $0 + 64 } ?? false
@@ -188,43 +181,29 @@ public final class Governor {
         // Squeezing is counted from when big jobs started running; the baseline resets when none are.
         if squeezedAtStart == nil || !running.contains(where: isHeavy) { squeezedAtStart = status.squeezedBytes }
         let squeezed = status.squeezedBytes > squeezedAtStart! ? status.squeezedBytes - squeezedAtStart! : 0
-        var budget = Self.plannable(status, squeezedSince: squeezed) - reserve
-            - running.filter { !bornPids.contains($0.pid) }.reduce(0) { $0 + expectedGrowth($1, now: now) }
-        let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
-        var coresUsed = running.filter { isHeavy($0) && !bornPids.contains($0.pid) }
-            .reduce(0.0) { $0 + (profiles.cores($1.signature) ?? max(1, $1.cpuCores)) }
+        let budget = Self.plannable(status, squeezedSince: squeezed) - reserve
+            - running.reduce(0) { $0 + expectedGrowth($1, now: now) }
         func heavyRunning(except pid: Int32) -> Bool { running.contains { $0.pid != pid && isHeavy($0) } }
         var acted = false
 
-        // 1. Known heavy jobs are admitted at birth only if their learned size and CPU fit.
-        for j in born {
-            guard let peak = profiles.peak(j.signature), peak >= Self.pauseMin else { continue }
-            let jobCores = profiles.cores(j.signature) ?? 1
-            if heavyRunning(except: j.pid), Int64(peak) > budget {
-                pause(j.pid, why: "needs about \(formatBytes(peak)), waiting for room"); acted = true
-            } else if heavyRunning(except: j.pid), coresUsed + jobCores > cores + 0.5 {
-                pause(j.pid, why: "all \(Int(cores)) cores are busy, it'll finish sooner in turn"); acted = true
-            } else { budget -= Int64(peak); coresUsed += jobCores }
+        // 1. Several copies of a program growing at once: once a later copy proves big while an earlier
+        //    one is still growing, it waits until the earlier one shows how big it gets.
+        var growingNames: Set<String> = []
+        for j in running where isHeavy(j) && !settled(j, now: now) {
+            if growingNames.contains(j.signature) {
+                pause(j.pid, why: "waiting to see how much memory the first copy needs"); acted = true
+            } else { growingNames.insert(j.signature) }
         }
 
-        // 2. Unknown kinds: once a second copy proves heavy while the first is still growing, it waits.
-        //    Tiny commands never cross the line, so they're never touched.
-        var learning: Set<String> = []
-        for j in running where profiles.peak(j.signature) == nil && j.footprint >= Self.provenHeavy && !settled(j, now: now) {
-            if learning.contains(j.signature) {
-                pause(j.pid, why: "waiting to see how much memory the first one needs"); acted = true
-            } else { learning.insert(j.signature) }
-        }
-
-        // 3. Emergency: forecast doesn't fit. Pause the newest job that is still growing (pausing a job
-        //    that has finished allocating frees nothing). One per tick, then look again.
+        // 2. Emergency: memory won't fit what's growing, or the Mac is swapping. Pause the newest big job
+        //    that is still growing (pausing one that has finished allocating frees nothing). One per tick.
         if budget < 0 || swapping, running.filter(isHeavy).count > 1,
            let j = running.last(where: { isHeavy($0) && $0.growthPerSec > Self.growing }) {
             pause(j.pid, why: swapping ? "the Mac started swapping" : "only \(formatBytes(status.availableBytes)) truly free"); acted = true
         }
 
-        // 4. Resume the longest-waiting job when its expected need fits. One at a time, with a short gap
-        //    so the last decision shows up in the numbers before the next.
+        // 3. Resume the longest-waiting job when it fits. One at a time, with a short gap so the last
+        //    decision shows up in the numbers before the next. Nothing waits more than 2 minutes.
         let oldestWait = jobs.values.compactMap(\.pausedAt).min().map { now.timeIntervalSince($0) } ?? 0
         let stalled = now.timeIntervalSince(lastProgress) > 10 || oldestWait > Self.maxWait
         guard !acted, now > brakeUntil || stalled, now.timeIntervalSince(lastResume) > 0.3 || stalled,
@@ -234,10 +213,9 @@ public final class Governor {
         let fits: Bool
         if let est = estimate(j, now: now) {
             fits = Int64(est) - Int64(j.footprint) < budget - Self.hysteresis
-                && coresUsed + (profiles.cores(j.signature) ?? 1) <= cores + 0.5
         } else {
-            // Size unknown and a copy is still showing us: wait for it.
-            fits = !running.contains { $0.signature == j.signature } && budget > Self.hysteresis * 2
+            // Size unknown and a copy is still growing: wait for it to show its size.
+            fits = !running.contains { $0.signature == j.signature && isHeavy($0) } && budget > Self.hysteresis * 2
         }
         if nothingRunning || stalled || fits {
             resume(j.pid, why: oldestWait > Self.maxWait ? "waited 2 minutes, its turn regardless"
@@ -404,7 +382,9 @@ public final class Governor {
         return value
     }
 
-    private static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "bun", "deno", "java", "perl", "sh", "bash", "zsh"]
+    /// True for a bare interpreter or shell name, which says nothing about the work it's doing.
+    public static func isGenericName(_ signature: String) -> Bool { interpreters.contains(signature.lowercased()) }
+    static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "bun", "deno", "java", "perl", "sh", "bash", "zsh"]
 
     /// "What kind of job is this", stable across runs: the program, plus the script for interpreters.
     public static func signature(_ path: String, _ args: [String]) -> String {

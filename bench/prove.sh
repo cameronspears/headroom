@@ -243,6 +243,20 @@ P=$(start_batch "$T/smalljob 0.1" 8); G=$(govern --scope $P); mon=$(sample_pause
 wait_for $P; kill $mon $G 2>/dev/null; read maxp _ < "$T/p6b"
 [ "$maxp" -eq 0 ] && pass "6b small jobs: 0 of 8 paused" || fail "6b small jobs: $maxp paused"
 
+# 6d. A tiny job is never paused, even when its name once belonged to something huge. One program name
+# covers very different work (node runs a 5 MB script one minute and an 865 MB build the next).
+python3 - "$T" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "profiles.json")
+d = json.load(open(p)) if os.path.exists(p) else {}
+d["smalljob"] = {"peak": 2 << 30, "runs": 5}
+json.dump(d, open(p, "w"))
+PY
+P=$(start_batch "$T/smalljob 0.05" 8); G=$(govern --scope $P); mon=$(sample_paused smalljob "$T/p6d")
+wait_for $P; kill $mon $G 2>/dev/null; read maxp _ < "$T/p6d"
+[ "$maxp" -eq 0 ] && pass "6d misleading history: 0 of 8 tiny jobs paused, although their name had a learned peak of 2 GB" \
+                  || fail "6d misleading history: $maxp tiny jobs paused because their name once used 2 GB"
+
 # 6c. Big jobs that don't fit Headroom's plan wait their turn, all finish without swapping, and none waits
 # over 2 minutes. Judged by each job's own pages read back from disk, as in check 1.
 # Big enough to be governed (over 256 MB), and never more in total than the safe ceiling.
@@ -284,10 +298,18 @@ if want 8; then
 echo "8. Hook"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
+python3 - "$T" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "profiles.json")
+d = json.load(open(p)) if os.path.exists(p) else {}
+d["node"] = {"peak": 900 << 20, "runs": 5}; d["bigrender"] = {"peak": 3 << 30, "runs": 5}
+json.dump(d, open(p, "w"))
+PY
 plain=$(hook "ls -la"); par=$(hook "for f in a b c; do ./render \$f & done; wait"); viarun=$(hook "printf 'a\nb\n' | headroom run")
-if [ -z "$plain" ] && [[ "$par" == *"run"* ]] && [ -z "$viarun" ]; then
-    pass "8 hook: silent on an ordinary command, suggests headroom run for a parallel launch, silent when already using it"
-else fail "8 hook: plain='${plain:0:60}' parallel='${par:0:60}' via-run='${viarun:0:60}'"; fi
+generic=$(hook "node build.js"); specific=$(hook "./bigrender scene.blend")
+if [ -z "$plain" ] && [[ "$par" == *"run"* ]] && [ -z "$viarun" ] && [ -z "$generic" ] && [[ "$specific" == *"3.0 GB"* ]]; then
+    pass "8 hook: silent on ordinary commands, on headroom run, and on 'node' despite node once using 900 MB; suggests headroom run for a parallel launch; warns about a program known to need 3 GB"
+else fail "8 hook: plain='${plain:0:50}' parallel='${par:0:50}' via-run='${viarun:0:50}' generic='${generic:0:50}' specific='${specific:0:50}'"; fi
 echo
 fi
 

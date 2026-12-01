@@ -25,7 +25,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 
 ## Status
 
-Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use, and every claim has a passing check (see [proof](#proof)). **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on. Those rules are fixed (see [what it will never do](#what-it-will-never-do)), and watch mode is how you check that on your Mac before trusting it.
+Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use, and every claim has a passing check (see [proof](#proof)). **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on, and a later log showed it would still have paused small tools whose names had a big past. Both are fixed: the watcher now judges only what a job is using right now (see [what it will never do](#what-it-will-never-do)). Watch mode is how you check that on your Mac before trusting it. Until then, use `headroom run` for heavy batches.
 
 ## Install
 
@@ -118,13 +118,13 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 
 **Which processes are agent work.** Anything below Claude Code (or Codex, Gemini CLI, Cursor's agent, or opencode) in the process tree. Jobs an agent starts in the background with `&` or `nohup` lose their parent almost at once. Headroom still catches them, because they keep the process group of the shell that started them. Apps you open yourself are always their own group leader, so they never match.
 
-**How much memory is free.** Headroom counts memory that's truly free or instantly droppable: free pages, speculative and purgeable pages, and file cache. macOS's own figure is more optimistic, because it assumes it can squeeze other apps further. Planning with that figure lets too many heavy jobs in. Headroom keeps a reserve of 1 GB (or a sixteenth of your memory, if that's more) that it never plans into.
+**How much memory is free.** Headroom counts memory that's truly free or instantly droppable: free pages, speculative and purgeable pages, and file cache. macOS's own figure is more optimistic, because it assumes it can squeeze other apps further. Headroom plans into 80% of the truly free memory, because using all of it still makes macOS push other apps into swap. It also subtracts any memory macOS has squeezed out of other apps since a batch began, since that memory appeared by pushing someone else out. A reserve of 1 GB (or a sixteenth of your memory, if that's more) is never planned into.
 
-**When a job waits.**
-1. **Known jobs wait at the door.** If Headroom has learned a job needs 3 GB and that doesn't fit, a new copy is paused the moment it starts, before it allocates anything.
-2. **Unknown jobs are measured first.** When several copies of a new program start together, one runs. Any other copy that grows past 256 MB waits until the first one shows how big it gets. Then as many as fit are let in.
-3. **The swap brake.** If the kernel starts writing pages to swap, Headroom pauses the newest job that's still growing, and waits a few seconds before resuming anything.
-4. **CPU counts too.** Headroom learns how many cores each kind of job uses and doesn't start more than your Mac has.
+**`headroom run`: jobs start only when they fit.** It knows the exact command, so it can trust what it learned last time: if a job needs 3 GB and 3 GB isn't there, the job doesn't start yet. The first time it sees a job, it runs 1 to learn its size. It also learns how many cores each job uses and how fast each batch size finishes.
+
+**The watcher: what it does with jobs started some other way.** It judges only what each job is using right now, never what its name has used before. One program name covers very different work: `node` runs a 5 MB script one minute and an 865 MB build the next. So a past peak can't tell it whether this copy is big.
+1. **Copies are measured first.** When several copies of a program grow at once, any later copy that passes 256 MB waits until the first one shows how big it gets. Then as many as fit are let in.
+2. **The swap brake.** If memory won't fit what's growing, or the kernel starts writing pages to swap, it pauses the newest big job that's still growing, and waits a few seconds before resuming anything.
 
 Pausing uses `SIGSTOP`, and resuming uses `SIGCONT`. Resuming happens oldest first, so jobs that have waited longest go next.
 
@@ -134,7 +134,7 @@ Pausing uses `SIGSTOP`, and resuming uses `SIGCONT`. Resuming happens oldest fir
 
 ## What it will never do
 
-- **Pause anything small.** Only jobs of 256 MB or more can wait. Claude waits on small tools and hooks, and freezing one stalls a whole session.
+- **Pause anything small.** Only jobs using 256 MB or more right now can wait, whatever their name has used before. Claude waits on small tools and hooks, and freezing one stalls a whole session.
 - **Make anything wait more than 2 minutes.** After that, it's let back in regardless.
 - **Hold back a big job that's running alone.** One is always allowed to run.
 - **Leave anything frozen.** Quitting, turning off full control, or a crash releases every waiting job. On restart, Headroom releases anything a crashed copy left paused. If jobs are waiting when you choose Quit, it asks first, because releasing them all at once can itself cause swapping.
@@ -155,9 +155,10 @@ Results on a 16 GB M4 MacBook Air with several other agent sessions running:
 | 5. It finds the fastest batch size | Chose 6 at a time, the best of 1, 2, 3, 4 and 6 measured 3 times each in shuffled order |
 | 6a. Watch mode pauses nothing | 0 paused |
 | 6b. Small jobs are never paused | 0 of 8 paused |
+| 6d. Even with a misleading history | 0 of 8 tiny jobs paused, although their name had a learned peak of 2 GB |
 | 6c. Big jobs that don't fit wait | 8 jobs needing 8.4 GB with 4.4 GB to plan into: up to 3 waited, all finished, 8 pages read back, 0 MB swapped, longest wait 1 s |
 | 7. A crash never leaves jobs frozen | After a hard crash, the next copy released every waiting job |
-| 8. The hook speaks only when it matters | Silent on ordinary commands, advice on parallel launches |
+| 8. The hook speaks only when it matters | Silent on ordinary commands, and on `node` although node once used 900 MB; advice on parallel launches; warns about a program known to need 3 GB |
 
 For comparison, starting the same 8 jobs of check 1 all at once pushed the Mac's swap to about 25 GB a minute within seconds. The proof no longer does that, because doing it repeatedly crashed the test Mac.
 
