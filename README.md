@@ -27,6 +27,8 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 
 Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use, and every claim has a passing check (see [proof](#proof)). **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on, and a later log showed it would still have paused small tools whose names had a big past. Both are fixed: the watcher now judges only what a job is using right now (see [what it will never do](#what-it-will-never-do)). Watch mode is how you check that on your Mac before trusting it. Until then, use `headroom run` for heavy batches.
 
+**Whether the watcher should pause anything at all is being decided by measurement.** For a week, Headroom records every swap episode, how each would-pause decision turned out, and how often the hook is followed. The rules were set before any data came in: pausing is removed if it would have made even one wrong call (a process that lived under 2 minutes or stayed under 512 MB), or handled fewer than 1 swap episode a day. Otherwise it's kept and switched on. `headroom report` shows the numbers and the verdict.
+
 ## Install
 
 You need macOS 14 or later and Apple's command line tools (`xcode-select --install`).
@@ -109,6 +111,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom clean` | Stop every leftover |
 | `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `-- cmd` runs one command |
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
+| `headroom report` | The measurement that decides whether the watcher should ever pause anything: swap episodes, how each would-pause turned out, how often the hook speaks and is followed, and the verdict |
 | `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |
 | `headroom govern` | Run the governor in a terminal instead of the app (`--watch` to only log, `--scope <pid>` for one process tree) |
 | `headroom hook install` | Connect to Claude Code (`uninstall` to remove) |

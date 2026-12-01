@@ -130,10 +130,60 @@ case "hook":
     // Claude Code PreToolUse hook: tell the agent about memory before it launches heavy work.
     let input = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any]
     let command = ((input?["tool_input"] as? [String: Any])?["command"] as? String) ?? ""
-    if let note = hookNote(command: command, status: s) {
+    let note = hookNote(command: command, status: s)
+    if let note {
         let out = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "additionalContext": note]]
         print(String(decoding: try! JSONSerialization.data(withJSONObject: out), as: UTF8.self))
     }
+    // Measurement: did it speak, why, and does this session use `headroom run`? Never the command itself.
+    var said: [String] = []
+    if note?.contains("Memory is tight") == true { said.append("tight") }
+    if note?.contains("peaks at") == true { said.append("heavy") }
+    if note?.contains("pipe one command") == true { said.append("advice") }
+    // Sessions working on Headroom itself are marked, so building Headroom doesn't skew its own numbers.
+    let dev = ((input?["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" }) ?? false
+    Measure.append("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
+                                  "said": said, "used_run": command.contains("headroom run"), "dev": dev])
+
+case "report":
+    // The week-long measurement, judged by the rules fixed in Measure.swift before any data came in.
+    let episodes = Measure.read("episodes.jsonl"), decisions = Measure.read("decisions.jsonl")
+    let hooks = Measure.read("hook.jsonl").filter { ($0["dev"] as? Bool) != true }
+    let times = (episodes + decisions + hooks).compactMap { $0["at"] as? Double }
+    guard let start = times.min() else { print("No measurements yet. Headroom records swap episodes, watcher decisions and hook use as you work."); exit(0) }
+    let days = max(Date().timeIntervalSince1970 - start, 3600) / 86400
+    func perDay(_ n: Int) -> String { String(format: "%.1f a day", Double(n) / days) }
+    print(String(format: "Measured for %.1f days (the verdict is final after 7).\n", days))
+
+    let mb = episodes.compactMap { $0["mb"] as? Int }
+    print("Swap episodes: \(episodes.count) (\(perDay(episodes.count))), \(mb.reduce(0, +)) MB written in all, biggest \(mb.max() ?? 0) MB.")
+    var causes: [String: Int] = [:]
+    for e in episodes { for t in ((e["top"] as? [[String: Any]]) ?? []).prefix(3) {
+        let name = (t["name"] as? String ?? "?") + ((t["agent"] as? Bool) == true ? " (agent job)" : "")
+        causes[name, default: 0] += 1 } }
+    if !causes.isEmpty {
+        print("  Most often among the 3 biggest at the time: " + causes.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+    }
+    let reacted = episodes.filter { ($0["watcher_reacted"] as? Bool) == true }.count
+    print("  The watcher reacted to \(reacted) of them (\(perDay(reacted))).\n")
+
+    let wrong = decisions.filter { (($0["lived_s"] as? Int) ?? 0) < 120 || (($0["peak_mb"] as? Int) ?? 0) < 512 }
+    print("Would-pause decisions that have finished: \(decisions.count). Wrong calls (lived under 2 minutes or stayed under 512 MB): \(wrong.count).")
+    let wrongNames = Dictionary(grouping: wrong, by: { $0["name"] as? String ?? "?" }).mapValues(\.count)
+    if !wrongNames.isEmpty { print("  Wrong calls by program: " + wrongNames.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) \($0.value)" }.joined(separator: ", ")) }
+    print("")
+
+    let spoke = hooks.filter { ($0["spoke"] as? Bool) == true }
+    let advised = Set(hooks.filter { (($0["said"] as? [String]) ?? []).contains("advice") }.compactMap { $0["session"] as? String })
+    let usedRun = Set(hooks.filter { ($0["used_run"] as? Bool) == true }.compactMap { $0["session"] as? String })
+    print("Hook: ran on \(hooks.count) commands and spoke on \(spoke.count) (\(hooks.isEmpty ? 0 : spoke.count * 100 / hooks.count)%).")
+    print("  Sessions told about headroom run: \(advised.count). Of those, used it afterwards: \(advised.intersection(usedRun).count).\n")
+
+    let verdict: String
+    if !wrong.isEmpty { verdict = "Remove pausing: it would have made \(wrong.count) wrong call\(wrong.count == 1 ? "" : "s"). The rule allows none." }
+    else if Double(reacted) / days < 1 { verdict = String(format: "Remove pausing: it reacted to %.1f swap episodes a day. The rule needs at least 1.", Double(reacted) / days) }
+    else { verdict = "Keep pausing and switch it on: no wrong calls, and it handled at least 1 swap episode a day." }
+    print((days < 7 ? "Provisional verdict: " : "Verdict: ") + verdict)
 
 case "bench-report":
     _ = Report.take()
@@ -200,5 +250,5 @@ case "check":
     exit(ok ? 0 : 1)
 
 default:
-    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|hook [install|uninstall]] [--json]")
+    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|report|hook [install|uninstall]] [--json]")
 }

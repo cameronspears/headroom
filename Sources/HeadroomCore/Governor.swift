@@ -89,6 +89,8 @@ public final class Governor {
     private var cache: [Key: Details] = [:]
     private var lastProgress = Date()
     private var lastInfo: [Int32: proc_bsdinfo] = [:]
+    private let episodes = EpisodeRecorder()
+    private var decisions: [Int32: (at: Date, mb: UInt64, mode: String)] = [:]
     private var scans = 0
     private let lockFD: Int32
 
@@ -111,6 +113,7 @@ public final class Governor {
     public func tick() {
         status = MemoryStatus.read()
         let now = Date()
+        episodes.tick(status, agentPids: Set(jobs.keys), now: now)
         var next: [Int32: Job] = [:]
         for lite in scanManaged() {
             var job: Job
@@ -133,6 +136,13 @@ public final class Governor {
             }
         }
         profiles.saveIfNeeded()
+        // How each "would pause" turned out: a short life or a small peak means it was the wrong call.
+        for (pid, old) in jobs where next[pid]?.started != old.started {
+            guard let d = decisions.removeValue(forKey: pid) else { continue }
+            Measure.append("decisions.jsonl", ["at": d.at.timeIntervalSince1970, "name": old.name, "mode": d.mode,
+                "mb_at_decision": Int(d.mb >> 20), "peak_mb": Int(old.peak >> 20),
+                "lived_s": Int(now.timeIntervalSince1970 - old.started)])
+        }
         jobs = next
         if jobs.values.contains(where: { $0.state == .running && $0.cpuCores > 0.1 }) { lastProgress = now }
         decide(now: now)
@@ -253,6 +263,8 @@ public final class Governor {
         jobs[pid] = j
         savePaused()
         log("\(mode == .watch ? "Would pause" : "Paused") \(j.name) (\(formatBytes(j.footprint))) — \(why)")
+        if decisions[pid] == nil { decisions[pid] = (Date(), j.footprint, mode.rawValue) }
+        episodes.decisionMade(at: Date())
     }
 
     public func resume(_ pid: Int32, why: String) {
