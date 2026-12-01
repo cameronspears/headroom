@@ -59,7 +59,7 @@ public final class Governor {
     /// What admission plans with: memory that's truly free or instantly droppable. Strict on purpose;
     /// starvation is prevented by maxWait and by always letting a lone big job run.
     public static func plannable(_ s: MemoryStatus) -> UInt64 { s.availableBytes }
-    static let stateDir: URL = {
+    public static let stateDir: URL = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Headroom")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -114,9 +114,13 @@ public final class Governor {
             next[lite.pid] = job
         }
         // Learn from every job that finished, light or heavy, so the next run needs no guessing.
-        for (pid, old) in jobs where (next[pid] == nil || next[pid]?.started != old.started || next[pid]?.signature != old.signature) && old.peak > 0 {
+        // Learn only from jobs that had finished growing. One killed halfway through filling memory
+        // would teach "this job is small", and the next batch would overshoot.
+        for (pid, old) in jobs where (next[pid] == nil || next[pid]?.started != old.started || next[pid]?.signature != old.signature)
+            && old.peak > 0 && old.growthPerSec < Self.growing {
             let cores = old.runSeconds > 0.5 ? Double(old.cpuNanos) / 1e9 / old.runSeconds : nil
-            if profiles.record(old, cores: cores), old.peak >= Self.heavyBytes {
+            if profiles.record(old.signature, peak: old.peak, cores: cores, seconds: old.runSeconds,
+                               waited: old.waitSeconds), old.peak >= Self.heavyBytes {
                 log("Learned: \(old.name) needs about \(formatBytes(old.peak))")
             }
         }
@@ -326,9 +330,21 @@ public final class Governor {
             return r
         }
 
+        // Jobs inside a `headroom run` batch were admitted before they started. Not ours to pause.
+        var runnerMemo = [Int32: Bool](minimumCapacity: info.count)
+        func underRunner(_ pid: Int32, depth: Int = 0) -> Bool {
+            if let hit = runnerMemo[pid] { return hit }
+            guard depth < 64, let i = info[pid], pid > 1 else { return false }
+            let d = details(pid, i)
+            let r = ((d.path as NSString).lastPathComponent == "headroom" && d.args.dropFirst().first == "run")
+                || underRunner(Int32(i.pbi_ppid), depth: depth + 1)
+            runnerMemo[pid] = r
+            return r
+        }
+
         let now = Date()
         var result: [Lite] = []
-        for (pid, i) in info where pid != me && !isAgent(pid, i) {
+        for (pid, i) in info where pid != me && !isAgent(pid, i) && !underRunner(pid) {
             let pgid = Int32(i.pbi_pgid)
             if let parent = info[Int32(i.pbi_ppid)], details(Int32(i.pbi_ppid), parent).isApp { continue }
             if details(pid, i).isApp, i.pbi_ppid == 1 { continue } // an app you opened
@@ -367,7 +383,7 @@ public final class Governor {
         let cmd = ([path] + args.prefix(2)).joined(separator: " ")
         let agent = Self.agentMarkers.contains { cmd.contains($0) } || (path as NSString).lastPathComponent == "claude"
         let isApp = !agent && path.contains(".app/") && !Classify.devBundleMarkers.contains { path.contains($0) }
-        let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: signature(path, args), isApp: isApp)
+        let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args), isApp: isApp)
         if cache.count > 5000 { cache.removeAll() }
         cache[key] = value
         return value
@@ -376,7 +392,7 @@ public final class Governor {
     private static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "bun", "deno", "java", "perl", "sh", "bash", "zsh"]
 
     /// "What kind of job is this", stable across runs: the program, plus the script for interpreters.
-    func signature(_ path: String, _ args: [String]) -> String {
+    public static func signature(_ path: String, _ args: [String]) -> String {
         let exe = (path as NSString).lastPathComponent
         guard Self.interpreters.contains(exe),
               let script = args.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return exe }
@@ -385,7 +401,7 @@ public final class Governor {
 
     private func displayName(_ path: String, _ args: [String]) -> String {
         let exe = (path as NSString).lastPathComponent
-        let sig = signature(path, args)
+        let sig = Self.signature(path, args)
         return sig == exe ? exe : sig.replacingOccurrences(of: exe + " ", with: "") + " (\(exe))"
     }
 }
@@ -394,61 +410,3 @@ func startTime(_ i: proc_bsdinfo) -> TimeInterval {
     TimeInterval(i.pbi_start_tvsec) + TimeInterval(i.pbi_start_tvusec) / 1e6
 }
 
-/// Peak memory per kind of job, remembered across runs.
-public final class Profiles {
-    struct Entry: Codable { var peak: UInt64; var runs: Int; var cores: Double?; var seconds: Double? }
-    private var entries: [String: Entry]
-    private let file: URL
-
-    public init() {
-        file = Governor.stateDir.appendingPathComponent("profiles.json")
-        entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: file))) ?? [:]
-    }
-
-    public func peak(_ signature: String) -> UInt64? { entries[signature]?.peak }
-    public func cores(_ signature: String) -> Double? { entries[signature]?.cores }
-
-    /// Leans toward the larger of past and present, so one light run doesn't erase a heavy history.
-    /// Heavy jobs also go into a history log, the raw data for smarter scheduling later.
-    /// Returns true when this is the first thing learned about the job.
-    @discardableResult
-    func record(_ job: Governor.Job, cores: Double?) -> Bool {
-        let old = entries[job.signature]
-        let n = Double(old?.runs ?? 0)
-        func avg(_ a: Double?, _ b: Double?) -> Double? {
-            guard let b else { return a }
-            return a.map { ($0 * min(n, 9) + b) / (min(n, 9) + 1) } ?? b
-        }
-        entries[job.signature] = Entry(
-            peak: max(old?.peak ?? 0, job.peak), // a job killed early must not teach "it's small"
-            runs: (old?.runs ?? 0) + 1,
-            cores: avg(old?.cores, cores),
-            seconds: avg(old?.seconds, job.runSeconds > 0 ? job.runSeconds : nil))
-        dirty = true
-        if job.peak >= Governor.heavyBytes { appendHistory(job, cores: cores) }
-        return old == nil
-    }
-
-    private func appendHistory(_ job: Governor.Job, cores: Double?) {
-        let line: [String: Any] = ["at": Date().timeIntervalSince1970, "job": job.signature, "peak": job.peak,
-                                   "cores": cores ?? 0, "ran": job.runSeconds, "waited": job.waitSeconds]
-        guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
-        data.append(0x0A)
-        let url = file.deletingLastPathComponent().appendingPathComponent("history.jsonl")
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
-        else { try? data.write(to: url) }
-    }
-
-    public func flush() { savedAt = .distantPast; saveIfNeeded() }
-    private var dirty = false
-    private var savedAt = Date.distantPast
-    func saveIfNeeded() {
-        guard dirty, Date().timeIntervalSince(savedAt) > 2 else { return }
-        try? JSONEncoder().encode(entries).write(to: file, options: .atomic)
-        dirty = false; savedAt = Date()
-    }
-
-    public var all: [(signature: String, peak: UInt64, runs: Int, cores: Double?, seconds: Double?)] {
-        entries.map { ($0.key, $0.value.peak, $0.value.runs, $0.value.cores, $0.value.seconds) }.sorted { $0.peak > $1.peak }
-    }
-}

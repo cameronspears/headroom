@@ -24,18 +24,26 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     var lines: [String] = []
     // Only when macOS itself says memory is under pressure; a busy Mac is often low on truly free
     // memory, and a note on every command would teach agents to ignore it.
-    if status.pressure != .normal {
+    // At most once every 5 minutes, so it stays a signal and doesn't become noise.
+    let warned = Governor.stateDir.appendingPathComponent("hook-warned")
+    let lastWarned = (try? FileManager.default.attributesOfItem(atPath: warned.path)[.modificationDate] as? Date) ?? .distantPast
+    if status.pressure != .normal, Date().timeIntervalSince(lastWarned) > 300 {
+        FileManager.default.createFile(atPath: warned.path, contents: nil)
         lines.append("Memory is tight on this Mac: \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Avoid starting new heavy processes; finish or stop running ones first.")
     }
     for p in heavy.prefix(3) {
         let fit = max(1, Int(spare / max(p.peak, 1)))
         lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. About \(fit) can run at once right now.")
     }
-    guard !lines.isEmpty else { return nil }
-    let enforcing = UserDefaults(suiteName: "dev.headroom.app")?.bool(forKey: "enforcing") ?? false
-    lines.append(enforcing
-        ? "Headroom pauses extra agent jobs and resumes them in order, so launching more in parallel won't finish sooner. Run long jobs with run_in_background, since a paused job can outlast a foreground timeout."
-        : "Launching more than that in parallel will push the Mac into swap and make everything slower.")
+    // Several things launched at once (`&`, xargs -P, parallel) is exactly what `headroom run` is for.
+    let parallel = command.contains(" & ") || command.contains("&\n") || command.hasSuffix("&")
+        || command.contains("xargs -P") || command.contains("parallel ")
+    let usesRunner = command.contains("headroom run")
+    guard !lines.isEmpty || (parallel && !usesRunner) else { return nil }
+    if !usesRunner && (parallel || !heavy.isEmpty) {
+        let me = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        lines.append("To run several heavy jobs, pipe one command per line into `\(me) run` instead of starting them in parallel: it runs as many as fit in memory, at the batch size that finishes fastest, and prints progress. Example: printf '%s\\n' 'cmd a' 'cmd b' | \(me) run. Use run_in_background for long batches.")
+    }
     return "Headroom: " + lines.joined(separator: " ")
 }
 
@@ -140,13 +148,47 @@ case "bench-tick":
     let t0 = Date(); let n = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "100") ?? 100; for _ in 0..<n { gov.tick() }
     print(String(format: "tick: %.2f ms", Date().timeIntervalSince(t0) * 1000 / Double(n)))
 
+case "run":
+    // Run a batch: commands from stdin (one per line) or one command after `--`.
+    var commands: [String] = []
+    var cap: Int?, label: String?
+    var i = args.index(after: args.firstIndex(of: "run")!)
+    while i < args.count {
+        switch args[i] {
+        case "-j": i += 1; cap = i < args.count ? Int(args[i]) : nil
+        case "--label": i += 1; label = i < args.count ? args[i] : nil
+        case "--": commands = [args[(i + 1)...].joined(separator: " ")]; i = args.count
+        default: break
+        }
+        i += 1
+    }
+    if commands.isEmpty || commands == [""] {
+        commands = (readLine(strippingNewline: true).map { [$0] } ?? [])
+        while let line = readLine(strippingNewline: true) { commands.append(line) }
+        commands = commands.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+    }
+    guard !commands.isEmpty else {
+        print("usage: printf '%s\\n' 'cmd 1' 'cmd 2' | headroom run [-j N] [--label NAME]\n       headroom run -- cmd args")
+        exit(2)
+    }
+    signal(SIGINT) { _ in Runner.stopRequested = true }
+    signal(SIGTERM) { _ in Runner.stopRequested = true }
+    let runner = Runner(commands: commands, maxParallel: cap, label: label) { print("headroom: " + $0); fflush(stdout) }
+    exit(runner.run().failed == 0 ? 0 : 1)
+
 case "learned":
     let all = Profiles().all
     if all.isEmpty { print("Nothing learned yet. Headroom learns each job's peak memory as agent jobs finish.") }
+    let profiles = Profiles()
     for p in all where p.peak >= 100 << 20 {
         let cpu = p.cores.map { String(format: ", %.1f cores", $0) } ?? ""
         let time = p.seconds.map { String(format: ", %.0fs", $0) } ?? ""
         print("\(formatBytes(p.peak))\(cpu)\(time)  \(p.signature)  (\(p.runs) run\(p.runs == 1 ? "" : "s"))")
+        let speeds = profiles.speeds(p.signature).sorted { $0.key < $1.key }
+        if !speeds.isEmpty {
+            let best = speeds.max { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds }!.key
+            print("    " + speeds.map { "\($0.key) at a time: \(String(format: "%.0f", $0.value.seconds))s each\($0.key == best ? " (fastest)" : "")" }.joined(separator: " · "))
+        }
     }
 
 case "check":
@@ -157,5 +199,5 @@ case "check":
     exit(ok ? 0 : 1)
 
 default:
-    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|govern [--watch]|learned|hook [install|uninstall]] [--json]")
+    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|hook [install|uninstall]] [--json]")
 }

@@ -1,0 +1,108 @@
+import Darwin
+import Foundation
+
+/// What Headroom has learned about each kind of job, shared by the app and every `headroom run`.
+///
+/// Several processes write this file at once, so each one only writes the job kinds it changed,
+/// merged under a file lock. Nobody overwrites anyone else's learning.
+public final class Profiles {
+    struct Entry: Codable {
+        var peak: UInt64
+        var runs: Int
+        var cores: Double?
+        var seconds: Double?
+        /// Seconds per job at each batch size ("2" = two at a time). The tuner's raw data.
+        var speed: [String: Speed]?
+    }
+
+    public struct Speed: Codable {
+        public var seconds: Double
+        public var runs: Int
+    }
+
+    private var entries: [String: Entry]
+    private var changed: Set<String> = []
+    private let file = Governor.stateDir.appendingPathComponent("profiles.json")
+    private let lockFile = Governor.stateDir.appendingPathComponent("profiles.lock")
+
+    public init() { entries = Self.read(file) }
+
+    private static func read(_ url: URL) -> [String: Entry] {
+        (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+    }
+
+    public func peak(_ signature: String) -> UInt64? { entries[signature]?.peak }
+    public func cores(_ signature: String) -> Double? { entries[signature]?.cores }
+    public func seconds(_ signature: String) -> Double? { entries[signature]?.seconds }
+
+    public func speeds(_ signature: String) -> [Int: Speed] {
+        Dictionary(uniqueKeysWithValues: (entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
+    }
+
+    /// Records one finished job. Keeps the largest peak ever seen, so a run cut short can't teach
+    /// "this job is small". Returns true the first time a kind of job is learned.
+    @discardableResult
+    public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0) -> Bool {
+        let old = entries[signature]
+        let n = Double(min(old?.runs ?? 0, 9))
+        func avg(_ a: Double?, _ b: Double?) -> Double? {
+            guard let b else { return a }
+            return a.map { ($0 * n + b) / (n + 1) } ?? b
+        }
+        entries[signature] = Entry(peak: max(old?.peak ?? 0, peak), runs: (old?.runs ?? 0) + 1,
+                                   cores: avg(old?.cores, cores), seconds: avg(old?.seconds, seconds > 0 ? seconds : nil),
+                                   speed: old?.speed)
+        changed.insert(signature)
+        if peak >= Governor.heavyBytes { appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited) }
+        return old == nil
+    }
+
+    /// Records how long one job took while `concurrency` jobs of its kind ran side by side.
+    public func recordSpeed(_ signature: String, concurrency: Int, seconds: Double) {
+        guard concurrency > 0, seconds > 0, var e = entries[signature] else { return }
+        var speed = e.speed ?? [:]
+        let key = String(concurrency)
+        if let old = speed[key] {
+            let n = Double(min(old.runs, 9))
+            speed[key] = Speed(seconds: (old.seconds * n + seconds) / (n + 1), runs: old.runs + 1)
+        } else {
+            speed[key] = Speed(seconds: seconds, runs: 1)
+        }
+        e.speed = speed
+        entries[signature] = e
+        changed.insert(signature)
+    }
+
+    private func appendHistory(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double) {
+        let line: [String: Any] = ["at": Date().timeIntervalSince1970, "job": signature, "peak": peak,
+                                   "cores": cores ?? 0, "ran": seconds, "waited": waited]
+        guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
+        data.append(0x0A)
+        let url = Governor.stateDir.appendingPathComponent("history.jsonl")
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
+        else { try? data.write(to: url) }
+    }
+
+    private var savedAt = Date.distantPast
+    public func flush() { savedAt = .distantPast; saveIfNeeded() }
+
+    /// Writes only what this process changed, merged into whatever others wrote, under a lock.
+    /// Then adopts everyone else's learning too.
+    public func saveIfNeeded() {
+        guard !changed.isEmpty, Date().timeIntervalSince(savedAt) > 2 else { return }
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return }
+        flock(fd, LOCK_EX)
+        defer { flock(fd, LOCK_UN); close(fd) }
+        var merged = Self.read(file)
+        for key in changed { merged[key] = entries[key] }
+        try? JSONEncoder().encode(merged).write(to: file, options: .atomic)
+        entries = merged
+        changed.removeAll()
+        savedAt = Date()
+    }
+
+    public var all: [(signature: String, peak: UInt64, runs: Int, cores: Double?, seconds: Double?)] {
+        entries.map { ($0.key, $0.value.peak, $0.value.runs, $0.value.cores, $0.value.seconds) }.sorted { $0.peak > $1.peak }
+    }
+}

@@ -14,15 +14,15 @@ final class Model {
     }
     /// Runs Headroom at login and restarts it within seconds if it ever crashes, so a paused job is
     /// never left frozen. Turning it off stops Headroom, which lets every waiting job go first.
-    static let loginAgent = SMAppService.agent(plistName: "dev.headroom.agent.plist")
-    var launchAtLogin = Model.loginAgent.status == .enabled {
-        didSet { try? launchAtLogin ? Model.loginAgent.register() : Model.loginAgent.unregister() }
+    var launchAtLogin = LoginAgent.isInstalled {
+        didSet { if launchAtLogin { try? LoginAgent.install() } else { LoginAgent.uninstall() } }
     }
     var popoverOpen = false { didSet { if popoverOpen { refresh() } } }
 
     /// The governor: holds agent jobs back so the Mac never swaps. nil if `headroom govern` already runs one.
     let governor = Governor()
     var agentJobs: [Governor.Job] = []
+    var batches: [Runner.Status] = []
     var reasons: [Int32: String] = [:]
     /// Off = watch only (decide and log, never pause). Starts off until the log shows good decisions.
     /// The governor's mode is the one source of truth; this mirrors it for the UI and saves your choice.
@@ -102,6 +102,7 @@ final class Model {
     var agentBytes: UInt64 { agentJobs.reduce(0) { $0 + $1.footprint } }
 
     func refresh() {
+        batches = Runner.activeBatches()
         let previous = Dictionary(uniqueKeysWithValues: report.leftovers.flatMap(\.procs).map { ($0.pid, $0.cpuNanos) })
         let before = report.status.swapouts
         report = Report.take()

@@ -10,12 +10,12 @@ struct HeadroomApp: App {
         let args = CommandLine.arguments
         if args.contains("--install") {
             // Register the login agent; launchd then starts the real, supervised copy.
-            do { try Model.loginAgent.register(); print("Registered: \(Model.loginAgent.status.rawValue)") }
+            do { try LoginAgent.install(); print("Installed: Headroom starts at login and is running now.") }
             catch { print("Could not register: \(error.localizedDescription)") }
             exit(0)
         }
         if args.contains("--uninstall") {
-            try? Model.loginAgent.unregister(); print("Login agent removed."); exit(0)
+            LoginAgent.uninstall(); print("Headroom stopped and removed from login."); exit(0)
         }
         // One copy only: a second governor would fight the first.
         if !args.contains("--snapshot"), NSRunningApplication.runningApplications(withBundleIdentifier: "dev.headroom.app")
@@ -67,6 +67,7 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: Theme.Space.s5) {
             MemoryMap(model: model)
             if !r.leftovers.isEmpty { LeftoversCard(model: model) }
+            if !model.batches.isEmpty { Batches(batches: model.batches) }
             AgentJobs(model: model)
             TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
             Footer()
@@ -192,6 +193,30 @@ struct LeftoversCard: View {
         }
         .padding(Theme.Space.s3)
         .background(Theme.warningTint, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+    }
+}
+
+/// Batches started with `headroom run`: progress at a glance.
+struct Batches: View {
+    let batches: [Runner.Status]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            SectionTitle(title: "Batches")
+            ForEach(batches, id: \.pid) { b in
+                VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                    HStack(spacing: Theme.Space.s2) {
+                        Text(b.label).font(.ui(Theme.Size.small, .semibold)).lineLimit(1)
+                        Text("\(b.done) of \(b.total) done · \(b.running) running").font(.ui(Theme.Size.caption))
+                            .foregroundStyle(Theme.inkMuted).lineLimit(1)
+                        Spacer(minLength: Theme.Space.s2)
+                        if let eta = b.eta { Text("about \(Runner.duration(eta)) left").font(.ui(Theme.Size.caption)).fixedSize() }
+                    }
+                    ProgressView(value: Double(b.done), total: Double(max(b.total, 1))).tint(Theme.ink)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 }
 

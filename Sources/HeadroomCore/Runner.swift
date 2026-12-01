@@ -1,0 +1,315 @@
+import Darwin
+import Foundation
+
+/// Runs a batch of commands the way a good dispatcher would: only as many at once as fit in memory,
+/// at the batch size that finishes fastest. Nothing starts without room, so nothing has to be paused.
+///
+/// Every finished job teaches it: peak memory, CPU cores, and seconds per job at each batch size.
+/// The next batch of the same kind starts from the fastest known batch size and occasionally tries
+/// one more or one fewer, so it keeps getting better (a simple hill-climb).
+public final class Runner {
+    public struct Result {
+        public let total: Int, failed: Int, seconds: Double
+        public let logDir: URL
+    }
+
+    struct Job {
+        let index: Int, signature: String, pid: pid_t, started: Date
+        var footprint: UInt64 = 0, peak: UInt64 = 0, growthPerSec: Double = 0
+        var cpuNanos: UInt64 = 0, cpuCores: Double = 0
+        /// Most cores seen at once. On a busy Mac the average is squeezed by others; the peak shows what it wants.
+        var maxCores: Double = 0
+        var concurrencySum = 0, samples = 0, sampledAt = Date()
+    }
+
+    let commands: [String]
+    let signatures: [String]
+    let maxParallel: Int?
+    let label: String
+    /// The most common job type in the batch: what the plan and estimates are about.
+    let mainSignature: String
+    let say: (String) -> Void
+    let profiles = Profiles()
+    let reserve: UInt64
+    public let logDir: URL
+    private let statusFile: URL
+    private var pending: [Int]
+    private var running: [pid_t: Job] = [:]
+    private var done = 0, failed = 0
+    private var exploring: [String: (k: Int, finishedAt: Int)] = [:]
+    private var explored: Set<String> = []
+    private var lastSwapouts: UInt64?
+    private var brakeUntil = Date.distantPast
+    private let started = Date()
+    private let cores = ProcessInfo.processInfo.activeProcessorCount
+    public static var stopRequested = false
+
+    public init(commands: [String], maxParallel: Int?, label: String?, say: @escaping (String) -> Void) {
+        self.commands = commands
+        signatures = commands.map(Runner.signature)
+        self.maxParallel = maxParallel
+        mainSignature = Dictionary(grouping: signatures, by: { $0 }).max { $0.value.count < $1.value.count }?.key ?? "job"
+        self.label = label ?? mainSignature
+        self.say = say
+        pending = Array(commands.indices)
+        reserve = Governor.defaultReserve(MemoryStatus.read().totalBytes)
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Headroom/runs/\(stamp)-\(self.label.filter { $0.isLetter || $0.isNumber })")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: Runner.batchDir, withIntermediateDirectories: true)
+        statusFile = Runner.batchDir.appendingPathComponent("\(getpid()).json")
+    }
+
+    // MARK: - The loop
+
+    public func run() -> Result {
+        say(plan())
+        while !pending.isEmpty || !running.isEmpty {
+            if Runner.stopRequested { stopAll(); break }
+            reap()
+            sample()
+            admit()
+            writeStatus()
+            usleep(250_000)
+        }
+        profiles.flush()
+        try? FileManager.default.removeItem(at: statusFile)
+        let total = Date().timeIntervalSince(started)
+        say("finished \(done) of \(commands.count) in \(Runner.duration(total)), \(failed) failed. Logs: \(logDir.path)")
+        return Result(total: commands.count, failed: failed + pending.count, seconds: total, logDir: logDir)
+    }
+
+    private func plan() -> String {
+        let sig = mainSignature
+        let n = commands.count
+        guard let peak = profiles.peak(sig) else {
+            return "\(n) job\(n == 1 ? "" : "s") (\(sig)). First time: running 1 to learn how much memory it needs, then as many as fit."
+        }
+        var facts = [formatBytes(peak)]
+        if let c = profiles.cores(sig) { facts.append(String(format: "%.1f cores", c)) }
+        if let s = profiles.seconds(sig) { facts.append(Runner.duration(s)) }
+        // What memory allows right now, not just what's fastest in theory.
+        let room = Int64(MemoryStatus.read().availableBytes) - Int64(reserve) - Int64(Runner.reservedByOthers())
+        let fits = max(1, Int(room / max(Int64(peak), 1)))
+        let fastest = target(sig, same: [], explore: false)
+        let k = min(fastest, fits, n)
+        let why = fits < min(fastest, n) ? " (memory is tight)" : ""
+        let eta = estimate(sig, remaining: n, k: k).map { ", about \(Runner.duration($0))" } ?? ""
+        return "\(n) jobs (\(sig)). Learned: \(facts.joined(separator: ", ")) each. Plan: \(k) at a time\(why)\(eta)."
+    }
+
+    // MARK: - Starting jobs
+
+    private func admit() {
+        let status = MemoryStatus.read()
+        let now = Date()
+        if let last = lastSwapouts, status.swapouts > last + 64 { brakeUntil = now.addingTimeInterval(3) }
+        lastSwapouts = status.swapouts
+        guard now > brakeUntil else { return }
+
+        var room = Int64(status.availableBytes) - Int64(reserve) - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
+        while let idx = pending.first {
+            let sig = signatures[idx]
+            let same = running.values.filter { $0.signature == sig }
+            if same.count >= target(sig, same: same) { break }
+            if let cap = maxParallel, running.count >= cap { break }
+            let need: Int64
+            if let p = profiles.peak(sig) { need = Int64(p) }
+            else if let settled = same.filter({ settled($0, now) }).map(\.peak).max() { need = Int64(settled) * 6 / 5 }
+            else if !same.isEmpty { break } // unknown kind: let the first copy show how big it gets
+            else { need = 0 }
+            if !running.isEmpty && need > room { break } // a lone job always runs, so the batch always moves
+            guard launch(idx) else { pending.removeFirst(); failed += 1; continue }
+            pending.removeFirst()
+            room -= need
+        }
+    }
+
+    /// The batch size to aim for: the fastest one measured, or a guess from cores per job.
+    /// Once per batch it tries one neighbour it hasn't measured yet, if the batch is big enough to tell.
+    func target(_ sig: String, same: [Job], explore: Bool = true) -> Int {
+        if let e = exploring[sig] { return e.k }
+        let speeds = profiles.speeds(sig)
+        guard let best = speeds.max(by: { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds })?.key else {
+            let c = profiles.cores(sig) ?? same.map(\.maxCores).max().flatMap { $0 > 0.3 ? $0 : nil }
+            guard let c else { return Int.max } // nothing known yet: memory decides
+            return max(1, Int((Double(cores) / max(c, 0.5)).rounded()))
+        }
+        let remaining = pending.filter { signatures[$0] == sig }.count + same.count
+        if explore, !explored.contains(sig) {
+            for k in [best + 1, best - 1] where k >= 1 && speeds[k] == nil && remaining >= k {
+                exploring[sig] = (k, done)
+                explored.insert(sig)
+                say("trying \(k) at a time to see if it's faster than \(best)")
+                return k
+            }
+            explored.insert(sig)
+        }
+        return best
+    }
+
+    private func launch(_ idx: Int) -> Bool {
+        let log = logDir.appendingPathComponent("job-\(idx + 1).log").path
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        posix_spawn_file_actions_adddup2(&actions, 1, 2)
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP)) // own group, so stopping it stops its children
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        var pid: pid_t = 0
+        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sh"), strdup("-c"), strdup(commands[idx]), nil]
+        defer { argv.forEach { free($0) } }
+        guard posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, environ) == 0 else {
+            say("[\(idx + 1)/\(commands.count)] could not start: \(commands[idx])")
+            return false
+        }
+        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date())
+        say("[\(idx + 1)/\(commands.count)] started (\(running.count) running)")
+        return true
+    }
+
+    // MARK: - Watching and learning
+
+    private func reap() {
+        for (pid, job) in running {
+            var status: Int32 = 0
+            var usage = rusage()
+            guard wait4(pid, &status, WNOHANG, &usage) == pid else { continue }
+            running[pid] = nil
+            let wall = Date().timeIntervalSince(job.started)
+            let exited = status & 0x7F == 0
+            let code = exited ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
+            let cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+                + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
+            if code == 0 {
+                done += 1
+                let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
+                profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall)
+                profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall)
+                say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak))")
+            } else {
+                failed += 1
+                say("[\(job.index + 1)/\(commands.count)] failed (exit \(code)). Log: \(logDir.appendingPathComponent("job-\(job.index + 1).log").path)")
+            }
+            if let e = exploring[job.signature], done - e.finishedAt >= e.k { exploring[job.signature] = nil }
+        }
+        profiles.saveIfNeeded()
+    }
+
+    /// Memory of each job's whole process tree (the shell, the program, and anything it starts).
+    private func sample() {
+        guard !running.isEmpty else { return }
+        var children: [Int32: [Int32]] = [:]
+        for pid in Proc.myPids() { if let i = Proc.bsdInfo(pid) { children[Int32(i.pbi_ppid), default: []].append(pid) } }
+        let now = Date()
+        let counts = Dictionary(grouping: running.values, by: \.signature).mapValues(\.count)
+        for (pid, var job) in running {
+            var stack = [pid], footprint: UInt64 = 0, cpu: UInt64 = 0
+            while let p = stack.popLast() {
+                var usage = rusage_info_v4()
+                if withUnsafeMutablePointer(to: &usage, {
+                    $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(p, RUSAGE_INFO_V4, $0) }
+                }) == 0 {
+                    footprint += usage.ri_phys_footprint
+                    cpu += machToNanos(usage.ri_user_time + usage.ri_system_time)
+                }
+                stack += children[p] ?? []
+            }
+            let dt = now.timeIntervalSince(job.sampledAt)
+            if dt > 0 && job.samples > 0 {
+                job.growthPerSec = 0.5 * job.growthPerSec + 0.5 * (Double(footprint) - Double(job.footprint)) / dt
+                job.cpuCores = Double(cpu &- job.cpuNanos) / 1e9 / dt
+                job.maxCores = max(job.maxCores, job.cpuCores)
+            }
+            job.footprint = footprint
+            job.peak = max(job.peak, footprint)
+            job.cpuNanos = cpu
+            job.sampledAt = now
+            job.concurrencySum += counts[job.signature] ?? 1
+            job.samples += 1
+            running[pid] = job
+        }
+    }
+
+    /// Many jobs load first and grow later, so a size is trusted only after 3 calm seconds.
+    private func settled(_ j: Job, _ now: Date) -> Bool {
+        now.timeIntervalSince(j.started) > 3 && j.growthPerSec < Double(20 << 20)
+    }
+
+    /// Memory this batch's running jobs are still expected to take. Other batches subtract it.
+    private func expectedGrowth() -> UInt64 {
+        running.values.reduce(0) { sum, j in
+            let est = profiles.peak(j.signature) ?? (j.footprint + UInt64(max(0, j.growthPerSec) * 2))
+            return sum + (est > j.footprint ? est - j.footprint : 0)
+        }
+    }
+
+    func estimate(_ sig: String, remaining: Int, k: Int) -> Double? {
+        let k = max(1, min(k, remaining))
+        guard let perJob = profiles.speeds(sig)[k]?.seconds ?? profiles.seconds(sig) else { return nil }
+        return (Double(remaining) / Double(k)).rounded(.up) * perJob
+    }
+
+    private func stopAll() {
+        say("stopping \(running.count) running job\(running.count == 1 ? "" : "s")")
+        for pid in running.keys { kill(-pid, SIGTERM) }
+        for pid in running.keys { var s: Int32 = 0; waitpid(pid, &s, 0) }
+        running.removeAll()
+    }
+
+    // MARK: - Status other batches and the app can see
+
+    static let batchDir = Governor.stateDir.appendingPathComponent("batches")
+
+    public struct Status: Codable {
+        public let pid: Int32, label: String, total: Int, done: Int, failed: Int, running: Int
+        public let reserved: UInt64, eta: Double?, updated: Date
+    }
+
+    private func writeStatus() {
+        let sig = mainSignature
+        let eta = estimate(sig, remaining: pending.count + running.count, k: max(1, running.count))
+        let s = Status(pid: getpid(), label: label, total: commands.count, done: done, failed: failed,
+                       running: running.count, reserved: expectedGrowth(), eta: eta, updated: Date())
+        try? JSONEncoder().encode(s).write(to: statusFile, options: .atomic)
+    }
+
+    /// Batches that are alive and fresh. Dead batches' files are ignored (and tidied up).
+    public static func activeBatches() -> [Status] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: batchDir, includingPropertiesForKeys: nil)) ?? []
+        return files.compactMap { url in
+            guard let s = try? JSONDecoder().decode(Status.self, from: Data(contentsOf: url)) else { return nil }
+            guard kill(s.pid, 0) == 0, Date().timeIntervalSince(s.updated) < 10 else {
+                try? FileManager.default.removeItem(at: url); return nil
+            }
+            return s
+        }
+    }
+
+    static func reservedByOthers() -> UInt64 {
+        activeBatches().filter { $0.pid != getpid() }.reduce(0) { $0 + $1.reserved }
+    }
+
+    // MARK: - Naming
+
+    /// The same name the governor uses: the program, plus the script for interpreters.
+    static func signature(_ command: String) -> String {
+        let words = command.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+            .drop { $0.contains("=") && !$0.hasPrefix("-") } // skip FOO=bar prefixes
+        guard let first = words.first else { return "job" }
+        return Governor.signature(first, Array(words))
+    }
+
+    public static func duration(_ s: Double) -> String {
+        s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"
+            : "\(Int(s) / 3600)h\(String(format: "%02d", Int(s) % 3600 / 60))m"
+    }
+}

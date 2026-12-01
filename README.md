@@ -16,14 +16,16 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 ## What it does
 
 - **Shows what's really using memory.** One number for how much is truly free, and a map of your whole 16 GB: apps, agent jobs, squeezed and free. Memory is grouped by project and app, not as 40 rows called `node`.
-- **Queues agent jobs that won't fit.** When 6 copies of a heavy job start at once, Headroom pauses the newest ones before they use memory. It resumes them in order as room frees up.
+- **Runs batches the smart way.** `headroom run` takes a list of commands and starts each one only when there's room. Nothing has to be paused, so nothing swaps.
+- **Finds the fastest batch size.** It records how long jobs take at each batch size and picks the fastest. Running 8 renders at once is often slower than 2 or 3, even with memory to spare, because they fight over the chip.
 - **Learns each kind of job.** After one run it knows Blender needs about 3 GB, so next time it lets in exactly as many as fit, before anything overshoots.
+- **Catches what slips past.** Jobs an agent starts without `headroom run` are watched too. When they won't fit, the newest ones wait until there's room.
 - **Tells the agent.** A Claude Code hook warns Claude before it launches something heavy: "Blender peaks at about 3 GB per process. About 2 can run at once right now."
 - **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight.
 
 ## Status
 
-Early, and honest about it. Seeing memory, cleaning up leftovers and the hook are ready to use. **Holding jobs back is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on. Those rules are fixed (see [what it will never do](#what-it-will-never-do)), and watch mode is how you check that on your Mac before trusting it.
+Early, and honest about it. Seeing memory, cleaning up leftovers, `headroom run` and the hook are ready to use. **Pausing jobs that were started some other way is off by default:** Headroom starts in watch mode, where it decides and logs but never pauses anything. Turn on full control once its log looks right on your own work. The first live version paused small tools that Claude was waiting on. Those rules are fixed (see [what it will never do](#what-it-will-never-do)), and watch mode is how you check that on your Mac before trusting it.
 
 ## Install
 
@@ -47,6 +49,43 @@ This adds one entry to `~/.claude/settings.json` and keeps a backup of the origi
 
 Headroom isn't notarized by Apple yet, which is why you build it yourself instead of downloading it.
 
+## Run a batch
+
+Pipe one command per line into `headroom run`:
+
+```sh
+printf '%s\n' 'encode a.mov' 'encode b.mov' 'encode c.mov' 'encode d.mov' | headroom run
+```
+
+Real output, the second time it saw this job. The first time, it ran 1 to learn its size:
+
+```
+headroom: 4 jobs (encode). Learned: 411 MB, 0.9 cores, 2s each. Plan: 1 at a time, about 10s.
+headroom: trying 2 at a time to see if it's faster than 1
+headroom: [1/4] started (1 running)
+headroom: [2/4] started (2 running)
+headroom: [1/4] done in 2s, peak 411 MB
+headroom: [2/4] done in 2s, peak 411 MB
+headroom: [3/4] started (1 running)
+headroom: [4/4] started (2 running)
+headroom: [3/4] done in 4s, peak 411 MB
+headroom: [4/4] done in 3s, peak 411 MB
+headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/...
+```
+
+Each job's output goes to its own log file. The exit code is 0 only if every job succeeded. `-j 4` caps the batch size, `-- command` runs a single command once there's room, and Ctrl-C stops the batch and everything its jobs started. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
+
+The first time it sees a kind of job, it runs 1 to learn its size and how many cores it uses, then lets in as many as fit. After that, it starts from the fastest batch size it has measured. Once per batch it tries one more or one fewer, if the batch is big enough to tell, so it keeps improving. `headroom learned` shows what it knows:
+
+```
+411 MB, 1.0 cores, 3s  encode  (8 runs)
+    1 at a time: 2s each · 2 at a time: 3s each (fastest)
+```
+
+Here 2 at a time wins: each job takes a little longer, but two finish together.
+
+The Claude Code hook tells Claude about `headroom run` whenever it's about to start several jobs in parallel.
+
 ## Try it in watch mode first
 
 Out of the box, Headroom only watches. Every decision goes to `~/Library/Logs/Headroom.log`:
@@ -68,8 +107,9 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom leftovers` | Leftovers, and why each one counts as one |
 | `headroom stop <pid>` | Stop one leftover and everything it started |
 | `headroom clean` | Stop every leftover |
+| `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `-- cmd` runs one command |
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
-| `headroom learned` | Peak memory, CPU cores and run time learned for each kind of job |
+| `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |
 | `headroom govern` | Run the governor in a terminal instead of the app (`--watch` to only log, `--scope <pid>` for one process tree) |
 | `headroom hook install` | Connect to Claude Code (`uninstall` to remove) |
 | `--json` | Machine-readable output |
@@ -88,7 +128,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 
 Pausing uses `SIGSTOP`, and resuming uses `SIGCONT`. Resuming happens oldest first, so jobs that have waited longest go next.
 
-**What it learns.** Peak memory, CPU cores and run time for each kind of job (the program, plus the script name for interpreters like `node` or `python`). It keeps the largest peak it has ever seen, so a run that was cut short can't teach it a job is small. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
+**What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`). It keeps the largest peak it has ever seen, so a run that was cut short can't teach it a job is small. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
 
 **What it costs.** One check takes about 0.6 ms of CPU, 10 times a second. The whole app uses about 1% of one core and 30 MB of memory.
 
@@ -110,7 +150,7 @@ The test: 8 jobs at once, each filling 1.5 GB with data that can't be compressed
 | Headroom, first time | All 8 finished | 155 MB |
 | Headroom, after learning | All 8 finished | 0 MB |
 
-These numbers come from a development build. Results depend heavily on what else your Mac is running: on a Mac already using most of its memory, runs since then have been inconclusive. Run the test yourself:
+These numbers come from a development build of the watcher. Later tests of `headroom run` on a Mac already using nearly all its memory confirmed it runs heavy jobs one at a time when that's all that fits, but no scheduler can avoid swap when less memory is free than one job needs. Results depend heavily on what else your Mac is running: on a Mac already using most of its memory, runs since then have been inconclusive. Run the test yourself:
 
 ```sh
 swiftc -O bench/hogjob.swift -o bench/hogjob
@@ -123,6 +163,8 @@ GOVERN=bench/governed.log bench/run.sh 8 1.5 "with headroom"
 - **macOS only,** Apple silicon tested.
 - **It can't make one job faster.** It stops jobs fighting each other. The win is that work finishes instead of thrashing.
 - **A waiting job can outlast a foreground command's timeout.** The hook tells Claude to run long jobs in the background for that reason.
+- **One program counts as one kind of job,** whatever its inputs. A small render and a huge render of the same program share what Headroom learns, and it keeps the largest size it has seen. That errs on the side of caution: the small one may run fewer at a time than it could.
+- **Speed tuning needs a Mac with spare cores.** When other work already uses every core, there's no faster batch size to find. On a test Mac that was fully busy, 6 Blender renders took the same time however they were scheduled.
 - **Agents are recognised by name.** Claude Code, Codex, Gemini CLI, Cursor's agent and opencode for now. Others need one line in `Governor.swift`.
 
 ## Questions
