@@ -1,0 +1,85 @@
+import Foundation
+
+/// Turns raw processes into things a person recognises. All the "what is this?" knowledge lives here.
+enum Classify {
+    static let home = NSHomeDirectory()
+
+    /// Browsers and tools that live inside .app bundles but are really dev helpers, not apps you opened.
+    static let devBundleMarkers = ["/claude-code/", "/ms-playwright/", "/puppeteer/", "/.cache/", "/node_modules/"]
+
+    static let devRuntimes: Set<String> = [
+        "node", "bun", "deno", "npm", "npx", "pnpm", "yarn", "esbuild", "turbo", "vite",
+        "python", "python3", "ruby", "uvicorn", "gunicorn", "go", "cargo",
+        "chrome", "chromium", "Chromium", "headless_shell", "firefox", "pw_run.sh",
+    ]
+
+    static func isAppBundled(_ p: Proc) -> Bool { p.facts.isAppBundled }
+    static func isDevRuntime(_ p: Proc) -> Bool { p.facts.isDevRuntime }
+    static func appName(_ p: Proc) -> String? { p.facts.appName }
+    static func label(_ p: Proc) -> String { p.facts.label }
+
+    static func isAppBundled(path: String) -> Bool {
+        path.contains(".app/") && !devBundleMarkers.contains { path.contains($0) }
+    }
+
+    static func isDevRuntime(name: String, path: String) -> Bool {
+        devRuntimes.contains(name) || devRuntimes.contains((path as NSString).lastPathComponent)
+            || path.contains("/ms-playwright/") || path.contains("/puppeteer/")
+    }
+
+    /// The outermost .app in the path, so every Chrome helper counts as "Google Chrome".
+    static func appName(path: String) -> String? {
+        guard isAppBundled(path: path), let r = path.range(of: ".app/") else { return nil }
+        return (String(path[..<r.lowerBound]) as NSString).lastPathComponent
+    }
+
+    private static var rootCache: [String: String?] = [:]
+    private static let lock = NSLock()
+
+    /// Nearest folder above `cwd` that looks like a project. Home and "/" are never projects.
+    static func projectRoot(_ cwd: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = rootCache[cwd] { return hit }
+        var result: String? = nil
+        if cwd.hasPrefix(home + "/") {
+            let fm = FileManager.default
+            var dir = cwd
+            while dir.hasPrefix(home + "/") {
+                if ["/.git", "/package.json", "/Package.swift", "/pyproject.toml", "/Cargo.toml", "/go.mod"]
+                    .contains(where: { fm.fileExists(atPath: dir + $0) }) { result = dir; break }
+                dir = (dir as NSString).deletingLastPathComponent
+            }
+            // No marker: a folder deep in home is still the best guess, but not ~/Library internals.
+            if result == nil, !cwd.hasPrefix(home + "/Library/") || cwd.contains("scratch-workspaces") { result = cwd }
+        }
+        rootCache[cwd] = result
+        return result
+    }
+
+    static func projectName(_ root: String) -> String {
+        root.contains("scratch-workspaces") ? "Claude scratch folder" : (root as NSString).lastPathComponent
+    }
+
+    /// A human name for what the process is doing, read from its command line.
+    static func label(name: String, path: String, args: [String]) -> String {
+        if ["zsh", "bash", "sh", "fish", "login"].contains(name) { return "Shell" }
+        let cmd = ([path] + args).joined(separator: " ").lowercased()
+        let rules: [(String, String)] = [
+            ("/claude-code/", "Claude Code session"),
+            ("next dev", "Next.js dev server"), ("next-server", "Next.js dev server"), ("next/dist", "Next.js"),
+            ("vitest", "Test runner (Vitest)"), ("vite", "Vite dev server"), ("astro dev", "Astro dev server"), ("expo start", "Expo"),
+            ("tsserver", "TypeScript checker"), ("typescript-language-server", "TypeScript checker"),
+            ("eslint", "ESLint"), ("esbuild", "esbuild bundler"), ("turbo", "Turborepo"),
+            ("playwright", "Test runner (Playwright)"), ("/ms-playwright/", "Test browser (Playwright)"),
+            ("/puppeteer/", "Test browser (Puppeteer)"), ("mcp", "MCP server"),
+            ("http.server", "Python web server"), ("uvicorn", "Python web server"),
+        ]
+        for (needle, name) in rules where cmd.contains(needle) {
+            if name == "MCP server", let pkg = args.first(where: { $0.contains("mcp") }) {
+                return "MCP server · " + ((pkg as NSString).lastPathComponent)
+            }
+            return name
+        }
+        return name
+    }
+}

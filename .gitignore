@@ -1,0 +1,7 @@
+.build/
+dist/
+bench/hogjob
+bench/*.log
+*.log
+.DS_Store
+.swiftpm/
