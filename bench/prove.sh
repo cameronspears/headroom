@@ -241,7 +241,8 @@ govern() { # $1 = budget MB, $2 = log name, rest = govern options
     local mb=$1 name=$2; shift 2
     HEADROOM_TEST_BUDGET_MB=$mb "$H" govern "$@" > "$T/gov-$name.log" 2>&1 & echo $! >> "$T/samplers"; echo $!
 }
-wait_for() { while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; }
+# Gives up after 5 minutes, so a copy left frozen fails its check instead of hanging the whole run.
+wait_for() { local n=0; while kill -0 "$1" 2>/dev/null && [ $n -lt 1500 ]; do sleep 0.2; n=$((n + 1)); done; }
 finished() { grep -c "job done" "$T/done-$1" 2>/dev/null || echo 0; }
 # Watches processes whose path contains $1: most stopped at once, longest any stayed stopped (s), and the
 # biggest any was (MB) at the moment it was first seen stopped: near zero means it was held at birth.

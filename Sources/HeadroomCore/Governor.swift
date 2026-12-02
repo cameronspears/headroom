@@ -39,6 +39,9 @@ public final class Governor {
         public internal(set) var waitSeconds: Double = 0
         /// Decided at first sight: crowd copies are let in or held; everything else just runs.
         var seen = false
+        /// It ran alongside another copy of itself. Only these teach recent sizes: a script's one-off forks (like
+        /// `$(seq 16)`) finish at 1 MB and would make its background copies look small just before they grow.
+        var inCrowd = false
         /// What was stopped along with it (it and its children), so exactly those are resumed.
         var frozen: [Int32: TimeInterval] = [:]
         var cpuNanos: UInt64 = 0
@@ -114,6 +117,17 @@ public final class Governor {
     private var decisions: [Int32: (at: Date, mb: UInt64, mode: String, kind: String)] = [:]
     /// The biggest a copy in each crowd has been, kept after copies finish (that's when they're done growing).
     private var crowdPeaks: [String: (peak: UInt64, seen: Date)] = [:]
+    /// The last 32 sizes of each kind of job seen finishing in the last hour, small ones included. Kept in memory
+    /// only: small jobs aren't saved to disk, and without this every new crowd of 2 MB `git status` calls was guessed
+    /// at 256 MB each.
+    private var recentPeaks: [String: (peaks: [UInt64], seen: Date)] = [:]
+    /// A kind of job's recent size: the 90th percentile, so one outlier can't speak for the rest. A script and its
+    /// own subshells share a name, and the script's total (all 96 of them) had made each 5 MB subshell look huge.
+    private func recentPeak(_ signature: String, now: Date) -> UInt64? {
+        guard let r = recentPeaks[signature], now.timeIntervalSince(r.seen) < 3600, !r.peaks.isEmpty else { return nil }
+        let sorted = r.peaks.sorted()
+        return sorted[sorted.count * 9 / 10]
+    }
     private var scans = 0
     private let lockFD: Int32
 
@@ -169,9 +183,21 @@ public final class Governor {
         for pid in next.keys { next[pid]!.tree = tree(pid); next[pid]!.treePeak = max(next[pid]!.treePeak, next[pid]!.tree) }
         children = kids
 
+        // A held job that stops counting as agent work must never drop off the list while stopped: nothing would
+        // ever resume it. It happened to the last copy of an agent crowd, which then looks like a session you opened,
+        // and it stayed frozen for 20 minutes. Let it go first. It's still running, so it teaches nothing yet.
+        var letGo: Set<Int32> = []
+        for (pid, old) in jobs where old.state == .paused && next[pid] == nil {
+            guard let i = Proc.bsdInfo(pid), startTime(i) == old.started else { continue }
+            resume(pid, why: "it no longer counts as agent work")
+            letGo.insert(pid)
+        }
         for (pid, old) in jobs where next[pid]?.started != old.started {
+            if letGo.contains(pid) { decisions[pid] = nil; continue }
             // A finished copy has shown its crowd's true size.
             if let c = old.crowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }
+            let recent = recentPeaks[old.signature].flatMap { now.timeIntervalSince($0.seen) < 3600 ? $0.peaks : nil } ?? []
+            if old.inCrowd { recentPeaks[old.signature] = (Array((recent + [old.treePeak]).suffix(32)), now) }
             // Learn from jobs big enough to matter, and only once they'd finished growing. One killed halfway
             // through filling memory would teach "this job is small", and the next crowd would overshoot.
             if old.peak >= Profiles.worthLearning, old.growthPerSec < Self.growing {
@@ -190,6 +216,7 @@ public final class Governor {
         }
         profiles.saveIfNeeded()
         crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
+        if scans % 600 == 0 { recentPeaks = recentPeaks.filter { now.timeIntervalSince($0.value.seen) < 3600 } }
         jobs = next
         decide(now: now)
     }
@@ -207,14 +234,17 @@ public final class Governor {
     }
 
     /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
-    /// (running and settled, or finished), then what this program has needed before. Nil if nothing is known.
+    /// (running and settled, or finished). Then the larger of what this kind of job needed in the last hour
+    /// and what it has needed before, so a small recent run can't make a big program look small. Nil if nothing is known.
     func cost(_ crowd: String, _ signature: String, now: Date) -> Int64? {
         let live = jobs.values.filter { $0.crowd == crowd && $0.state == .running && settled($0, now: now) }.map(\.treePeak).max()
         if let seen = [live, crowdPeaks[crowd]?.peak].compactMap({ $0 }).max() { return Int64(seen) * 6 / 5 }
-        return profiles.peak(signature).map { Int64($0) * 6 / 5 }
+        let recent = recentPeak(signature, now: now)
+        return [recent, profiles.peak(signature)].compactMap { $0 }.max().map { Int64($0) * 6 / 5 }
     }
 
-    private var squeezedAtStart: UInt64?
+    /// How much macOS had squeezed out of other apps, sampled once a second over the last minute.
+    private var squeezeLog: [(at: Date, bytes: UInt64)] = []
     private var lastSwapouts: UInt64?
     private var brakeUntil = Date.distantPast
     private var lastNetPause = Date.distantPast
@@ -235,11 +265,16 @@ public final class Governor {
         let swapping = Self.testBudget == nil && (lastSwapouts.map { status.swapouts > $0 + 64 } ?? false)
         lastSwapouts = status.swapouts
         if swapping { brakeUntil = now.addingTimeInterval(3) }
-        if crowdJobs.isEmpty { squeezedAtStart = nil; return }
+        if crowdJobs.isEmpty { squeezeLog = []; return }
 
         // The room left: what's plannable, minus what every running crowd copy may still grow into.
-        if squeezedAtStart == nil { squeezedAtStart = status.squeezedBytes }
-        let squeezed = status.squeezedBytes > squeezedAtStart! ? status.squeezedBytes - squeezedAtStart! : 0
+        // Squeezing counts since the crowds began or a minute ago, whichever is later. Counting it since the first
+        // crowd of the day made room vanish: on a busy Mac crowds never stop, and 2 GB squeezed over the hours
+        // left -1.5 GB of "room" with 3.5 GB truly free, so every crowd ran one copy at a time.
+        if squeezeLog.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { squeezeLog.append((now, status.squeezedBytes)) }
+        squeezeLog.removeAll { now.timeIntervalSince($0.at) > 60 }
+        let base = squeezeLog.first?.bytes ?? status.squeezedBytes
+        let squeezed = status.squeezedBytes > base ? status.squeezedBytes - base : 0
         var room: Int64
         if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
         else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) }
@@ -253,6 +288,7 @@ public final class Governor {
             room -= max(need(j), Int64(max(0, j.growthPerSec) * 2))
         }
         let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
+        for (_, copies) in members where copies.count > 1 { for j in copies where !j.inCrowd { jobs[j.pid]?.inCrowd = true } }
         // How many copies of each crowd are running now; kept current as copies are let in or held below.
         var runningIn = members.mapValues { $0.filter { $0.seen && $0.state == .running }.count }
         func othersRunning(_ j: Job) -> Bool { runningIn[j.crowd!]! - (j.seen && j.state == .running ? 1 : 0) > 0 }
@@ -489,9 +525,15 @@ public final class Governor {
     public static func isGenericName(_ signature: String) -> Bool { interpreters.contains(signature.lowercased()) }
     static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "bun", "deno", "java", "perl", "sh", "bash", "zsh"]
 
-    /// "What kind of job is this", stable across runs: the program, plus the script for interpreters.
+    /// "What kind of job is this", stable across runs: the program, plus the script for interpreters, plus the
+    /// subcommand for git (a 2 MB `git status` and a 1.2 GB `git repack` aren't the same kind of job).
     public static func signature(_ path: String, _ args: [String]) -> String {
         let exe = (path as NSString).lastPathComponent
+        if exe == "git" {
+            var rest = args.dropFirst()[...]
+            while let a = rest.first, a.hasPrefix("-") { rest = rest.dropFirst(a == "-C" || a == "-c" ? 2 : 1) }
+            return rest.first.map { "git " + $0 } ?? exe
+        }
         guard Self.interpreters.contains(exe),
               let script = args.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return exe }
         return exe + " " + (script as NSString).lastPathComponent
@@ -500,7 +542,7 @@ public final class Governor {
     private func displayName(_ path: String, _ args: [String]) -> String {
         let exe = (path as NSString).lastPathComponent
         let sig = Self.signature(path, args)
-        return sig == exe ? exe : sig.replacingOccurrences(of: exe + " ", with: "") + " (\(exe))"
+        return sig == exe || exe == "git" ? sig : sig.replacingOccurrences(of: exe + " ", with: "") + " (\(exe))"
     }
 }
 

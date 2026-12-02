@@ -134,7 +134,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 
 Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `SIGCONT` on exactly those.
 
-**What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`). It keeps the largest peak it has ever seen, so a run that was cut short can't teach it a job is small. Jobs under 32 MB aren't remembered, since their size never changes a decision. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
+**What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`, and the subcommand for `git`, since a 2 MB `git status` and a 1.2 GB repack aren't the same job). Its size estimate works like a peak meter: a bigger run raises it at once, and each smaller run lowers it a tenth of the way. A run cut short can't teach it a job is small, and one rare 1.2 GB `git` repack no longer marks every git command as heavy. Jobs under 32 MB aren't saved to disk. The watcher still remembers the last hour of them in memory, so a new crowd of small jobs isn't mistaken for big ones and held. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
 
 **What it costs.** One check takes about 1 ms of CPU, 10 times a second.
 
@@ -187,7 +187,7 @@ On a quiet Mac, some checks report SKIP: when there's room for everything, there
 - **A waiting copy can outlast a foreground command's timeout.** A script with a short timeout per copy may see a held copy time out.
 - **It can't stop your apps from swapping.** If the Claude app, open sessions and browsers alone fill memory, crowds wait, but those apps still swap. `headroom report` shows how much of each swap came from them.
 - **A copy that stays small, then suddenly grows, can fool it once.** Its size is guessed from copies that look settled. If they all jump later, the copies already started overshoot; the next crowd of that kind uses the bigger size.
-- **One program counts as one kind of job,** whatever its inputs. A small render and a huge render of the same program share what Headroom learns, and it keeps the largest size it has seen. That errs on the side of caution: the small one may run fewer at a time than it could.
+- **One program counts as one kind of job,** whatever its inputs. A small render and a huge render of the same program share what Headroom learns, and the estimate leans toward the largest recent size. That errs on the side of caution: the small one may run fewer at a time than it could.
 - **Speed tuning needs a Mac with spare cores.** When other work already uses every core, there's no faster batch size to find. On a test Mac that was fully busy, 6 Blender renders took the same time however they were scheduled.
 - **Agents are recognised by name.** Claude Code, Codex, Gemini CLI, Cursor's agent and opencode for now. Others need one line in `Governor.swift`.
 

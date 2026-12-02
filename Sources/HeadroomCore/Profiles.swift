@@ -33,7 +33,9 @@ public final class Profiles {
     public init() { entries = Self.read(file) }
 
     private static func read(_ url: URL) -> [String: Entry] {
-        (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+        var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+        all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
+        return all
     }
 
     public func peak(_ signature: String) -> UInt64? { entries[signature]?.peak }
@@ -44,8 +46,8 @@ public final class Profiles {
         Dictionary(uniqueKeysWithValues: (entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
     }
 
-    /// Records one finished job. Keeps the largest peak ever seen, so a run cut short can't teach
-    /// "this job is small". Returns true the first time a kind of job is learned.
+    /// Records one finished job. A run cut short only nudges the size down a tenth of the way, so it can't
+    /// teach "this job is small", and one freak run doesn't mark a program heavy forever. Returns true the first time a kind of job is learned.
     @discardableResult
     public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0) -> Bool {
         let old = entries[signature]
@@ -54,7 +56,10 @@ public final class Profiles {
             guard let b else { return a }
             return a.map { ($0 * n + b) / (n + 1) } ?? b
         }
-        entries[signature] = Entry(peak: max(old?.peak ?? 0, peak), runs: (old?.runs ?? 0) + 1,
+        // Like a peak meter: a bigger run raises the estimate at once, and each smaller run lowers it by a tenth
+        // of the gap. One rare 1.2 GB `git` repack among 100,000 git runs had made every git command "heavy".
+        let learned = old.map { max(peak, $0.peak - ($0.peak - min(peak, $0.peak)) / 10) } ?? peak
+        entries[signature] = Entry(peak: learned, runs: (old?.runs ?? 0) + 1,
                                    cores: avg(old?.cores, cores), seconds: avg(old?.seconds, seconds > 0 ? seconds : nil),
                                    speed: old?.speed)
         changed.insert(signature)
