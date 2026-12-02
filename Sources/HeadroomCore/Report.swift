@@ -15,7 +15,17 @@ public struct SessionUse: Codable, Identifiable {
     public let name: String
     public let bytes: UInt64
     public let processes: Int
-    public let id: Int32 // the session's process, so two chats with the same name stay apart
+    public let proc: Proc // the session's own process
+    /// When it finished: its last turn ended, nothing it started is still running (no background task,
+    /// watcher or dev server), and it's a Claude app chat, which reopens by itself when you click it.
+    /// Nil while it's working, waiting on you, has work running, or couldn't come back.
+    public let finishedSince: Date?
+    public var id: Int32 { proc.pid } // so two chats with the same name stay apart
+
+    /// How long a finished chat stays open. Measured on a 16 GB Mac: 34 chats sat finished for 12 to 27
+    /// hours, holding 6.5 GB, while reopening one costs about 1.5 s. The Claude app's own idle timer is 15 min.
+    public static let closeAfter: TimeInterval = 30 * 60
+    public func shouldClose(now: Date = Date()) -> Bool { finishedSince.map { now.timeIntervalSince($0) >= Self.closeAfter } ?? false }
 }
 
 /// Memory rolled up the way a person thinks about it: by project or by app.
@@ -71,11 +81,11 @@ public struct Report: Codable {
             return result
         }
 
-        let names = Classify.sessionNames(byPid)
+        let chats = Classify.chats(byPid)
         var sessionCache: [Int32: Int32?] = [:]
         func session(_ p: Proc) -> Int32? { // the pid of the chat that started it
             if let hit = sessionCache[p.pid] { return hit }
-            let result = names[p.pid] != nil ? p.pid : p.ppid > 1 ? byPid[p.ppid].flatMap(session) : nil
+            let result = chats[p.pid] != nil ? p.pid : p.ppid > 1 ? byPid[p.ppid].flatMap(session) : nil
             sessionCache[p.pid] = result
             return result
         }
@@ -84,7 +94,7 @@ public struct Report: Codable {
         var perSession: [Int32: (UInt64, Int)] = [:]
         for p in procs {
             let chat = session(p)
-            let member = Member(proc: p, label: Classify.label(p), session: chat.flatMap { names[$0] })
+            let member = Member(proc: p, label: Classify.label(p), session: chat.flatMap { chats[$0]?.name })
             if let c = chat { perSession[c, default: (0, 0)].0 += p.footprint; perSession[c]!.1 += 1 }
             let key: String, kind: Group.Kind, title: String, path: String?
             if let root = project(p) {
@@ -102,8 +112,12 @@ public struct Report: Codable {
         .filter { $0.bytes > 0 }
         .sorted { $0.bytes > $1.bytes }
 
-        sessions = perSession.map { SessionUse(name: names[$0.key]!, bytes: $0.value.0, processes: $0.value.1, id: $0.key) }
-            .sorted { $0.bytes > $1.bytes }
+        sessions = perSession.map { pid, use in
+            let c = chats[pid]!
+            return SessionUse(name: c.name, bytes: use.0, processes: use.1, proc: byPid[pid]!,
+                              finishedSince: c.reopens && use.1 == 1 ? c.idleSince : nil)
+        }
+        .sorted { $0.bytes > $1.bytes }
 
         func subtree(_ p: Proc) -> [Proc] { [p] + (children[p.pid] ?? []).flatMap(subtree) }
 
@@ -127,6 +141,29 @@ public struct Report: Codable {
         }
         leftovers = found.filter { !hasLeftoverAncestor($0.root.proc) }.sorted { $0.bytes > $1.bytes }
     }
+}
+
+/// Closes Claude chats that finished at least `SessionUse.closeAfter` ago, to free their memory until
+/// they're needed again: the Claude app reopens a closed chat, history and all, the moment you click it
+/// or send to it. Looks again right before closing, so a chat you just typed into is never touched.
+/// Returns the chats it closed and the memory they held.
+@discardableResult
+public func closeFinishedChats(log: (String) -> Void = Governor.appendLog) -> (chats: [SessionUse], freed: UInt64) {
+    let done = Report.take().sessions.filter { $0.shouldClose() }
+    guard !done.isEmpty else { return ([], 0) }
+    // SIGINT: an idle Claude exits with code 0, so the Claude app sees a normal end. SIGTERM (exit 143)
+    // made the app log the chat as a failed query. Anything still alive after 5 s gets the usual stop.
+    for c in done { kill(c.proc.pid, SIGINT) }
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline, done.contains(where: \.proc.stillAlive) { usleep(100_000) }
+    _ = stop(done.map(\.proc).filter(\.stillAlive))
+    let closed = done.filter { !$0.proc.stillAlive }
+    let freed = closed.reduce(0) { $0 + $1.bytes }
+    for c in closed {
+        let idle = Int(Date().timeIntervalSince(c.finishedSince!) / 60)
+        log("Closed finished chat \"\(c.name)\" (\(formatBytes(c.bytes)), idle \(idle >= 120 ? "\(idle / 60) h" : "\(idle) min")). It reopens when you click it.")
+    }
+    return (closed, freed)
 }
 
 /// Stops processes politely, then firmly. Children go first so nothing respawns.

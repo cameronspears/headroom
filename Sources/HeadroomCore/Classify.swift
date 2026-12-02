@@ -56,12 +56,13 @@ enum Classify {
         return result
     }
 
-    /// The name you gave each Claude session, by its process id. Claude writes one small file per open
+    /// What Claude says about each open session, by its process id. Claude writes one small file per open
     /// session to ~/.claude/sessions. A file whose process has gone, or whose pid now belongs to a newer
     /// process, is ignored.
-    static func sessionNames(_ byPid: [Int32: Proc]) -> [Int32: String] {
+    struct Chat { let name: String; let idleSince: Date?; let reopens: Bool }
+    static func chats(_ byPid: [Int32: Proc]) -> [Int32: Chat] {
         let dir = home + "/.claude/sessions"
-        var out: [Int32: String] = [:]
+        var out: [Int32: Chat] = [:]
         for file in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where file.hasSuffix(".json") {
             guard let data = FileManager.default.contents(atPath: dir + "/" + file),
                   let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -69,7 +70,12 @@ enum Classify {
                   let ms = d["startedAt"] as? Double, abs(p.started.timeIntervalSince1970 - ms / 1000) < 120
             else { continue }
             let folder = (d["cwd"] as? String).flatMap(projectRoot).map(projectName)
-            out[pid] = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled chat" + (folder.map { " in " + $0 } ?? "")
+            let name = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled chat" + (folder.map { " in " + $0 } ?? "")
+            // "idle" means its last turn ended. "busy" and "waiting" (on you) are never idle.
+            let idle = d["status"] as? String == "idle" ? (d["statusUpdatedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } : nil
+            // Only the Claude app reopens a closed chat by itself when you click it or send to it.
+            // A chat in a terminal would just be gone.
+            out[pid] = Chat(name: name, idleSince: idle, reopens: d["entrypoint"] as? String == "claude-desktop")
         }
         return out
     }

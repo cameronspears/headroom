@@ -342,10 +342,13 @@ public final class Governor {
     /// Tests log into their private folder, so they never clutter the log you read.
     private static let logURL = isRealApp ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom.log")
         : stateDir.appendingPathComponent("Headroom.log")
-    private func log(_ text: String) {
+    public static func appendLog(_ text: String) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(text)\n"
-        if let h = try? FileHandle(forWritingTo: Self.logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
-        else { try? Data(line.utf8).write(to: Self.logURL) }
+        if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? Data(line.utf8).write(to: logURL) }
+    }
+    private func log(_ text: String) {
+        Self.appendLog(text)
         events.append(Event(date: Date(), text: text))
         if events.count > 100 { events.removeFirst(events.count - 100) }
     }

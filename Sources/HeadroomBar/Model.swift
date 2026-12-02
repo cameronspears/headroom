@@ -12,6 +12,13 @@ final class Model {
     var autopilot = UserDefaults.standard.object(forKey: "autopilot") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autopilot, forKey: "autopilot") }
     }
+    /// On by default: chats that finished 30 minutes ago are closed, and reopen when you click them.
+    var closeChats = UserDefaults.standard.object(forKey: "closeChats") as? Bool ?? true {
+        didSet { if savesSettings { UserDefaults.standard.set(closeChats, forKey: "closeChats") } }
+    }
+    /// Chats closed since Headroom started, and what they held. Shown under "Claude chats".
+    var closedChats = 0
+    var closedBytes: UInt64 = 0
     /// Runs Headroom at login and restarts it within seconds if it ever crashes, so a paused job is
     /// never left frozen. Turning it off stops Headroom, which lets every waiting job go first.
     var launchAtLogin = LoginAgent.isInstalled {
@@ -101,6 +108,18 @@ final class Model {
         attachGovernor()
         // Every 2s while you're looking, every 20s in the background.
         if popoverOpen || ticks % 10 == 0 { refresh() }
+        if closeChats, ticks % 30 == 0, report.sessions.contains(where: { $0.shouldClose() }) { closeFinished() }
+    }
+
+    /// Off the main thread: closing waits up to 5 s for each chat to exit cleanly.
+    private func closeFinished() {
+        Task.detached {
+            let (closed, freed) = closeFinishedChats()
+            await MainActor.run {
+                self.closedChats += closed.count; self.closedBytes += freed
+                if !closed.isEmpty { self.refresh() }
+            }
+        }
     }
 
     /// True when pages were written to swap since the last look.

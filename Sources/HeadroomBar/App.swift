@@ -69,7 +69,7 @@ struct Panel: View {
             if !r.leftovers.isEmpty { LeftoversCard(model: model) }
             if !model.batches.isEmpty { Batches(batches: model.batches) }
             AgentJobs(model: model)
-            Chats(sessions: Array(r.sessions.prefix(5)))
+            Chats(model: model, sessions: Array(r.sessions.prefix(5)))
             TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
             Footer()
         }
@@ -304,15 +304,22 @@ struct AgentJobs: View {
 
 /// Which Claude chat is holding memory, by the name you see in the sidebar. Each total counts the
 /// session and everything it started: builds, dev servers, test browsers, renders.
+/// Finished chats close on their own; the line under the list says how many and what that freed.
 struct Chats: View {
+    let model: Model
     let sessions: [SessionUse]
 
     var body: some View {
-        if !sessions.isEmpty {
+        if !sessions.isEmpty || model.closedChats > 0 {
             VStack(alignment: .leading, spacing: Theme.Space.s1) {
                 SectionTitle(title: "Claude chats")
                 ForEach(sessions) { s in
-                    Row(title: s.name, detail: s.processes > 1 ? "\(s.processes) processes" : nil, value: formatBytes(s.bytes))
+                    Row(title: s.name, detail: s.finishedSince != nil ? "finished" : s.processes > 1 ? "\(s.processes) processes" : nil, value: formatBytes(s.bytes))
+                }
+                if model.closedChats > 0 {
+                    Text("Closed \(model.closedChats) finished chat\(model.closedChats == 1 ? "" : "s"), freed \(formatBytes(model.closedBytes)). Each reopens when you click it.")
+                        .font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -403,6 +410,9 @@ struct SettingsView: View {
             setting("Hold back crowds",
                     "When an agent starts many copies of something at once, extra copies wait until there's memory for them, instead of pushing your Mac into swap. Your own sessions and single jobs are never held. Off means Headroom only watches and writes what it would do to ~/Library/Logs/Headroom.log.",
                     Binding(get: { model.enforcing }, set: { model.enforcing = $0 }))
+            setting("Close finished chats",
+                    "Close a Claude chat 30 minutes after it finishes, if nothing it started is still running. It reopens with its full history when you click it, after a second or two. While closed, it can't be reached from your phone.",
+                    Binding(get: { model.closeChats }, set: { model.closeChats = $0 }))
             setting("Stop leftovers automatically",
                     "When memory gets tight, stop dev processes that have sat idle for 10 minutes after whatever started them closed.",
                     Binding(get: { model.autopilot }, set: { model.autopilot = $0 }))

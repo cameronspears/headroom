@@ -67,6 +67,24 @@ case "leftovers":
         print("\(formatBytes(l.bytes))  \(l.root.label) (pid \(l.root.id))\(l.project.map { " · \($0)" } ?? "") — \(l.reason)")
     }
 
+case "chats":
+    // Every open Claude chat, what it holds, and whether it's finished. --close closes the finished ones now.
+    if args.contains("--close") {
+        let (closed, freed) = closeFinishedChats { print($0) }
+        print(closed.isEmpty ? "No chat has been finished for \(Int(SessionUse.closeAfter / 60)) minutes." : "Closed \(closed.count) finished chat\(closed.count == 1 ? "" : "s"), freed \(formatBytes(freed)).")
+        break
+    }
+    if json { printJSON(report.sessions); break }
+    func ago(_ d: Date) -> String { let m = Int(Date().timeIntervalSince(d) / 60); return m >= 120 ? "\(m / 60) h" : "\(m) min" }
+    let done = report.sessions.filter { $0.shouldClose() }
+    for c in report.sessions {
+        let state = c.shouldClose() ? "finished \(ago(c.finishedSince!)) ago, will close"
+            : c.finishedSince.map { "finished \(ago($0)) ago" }
+            ?? (c.processes > 1 ? "has \(c.processes - 1) process\(c.processes == 2 ? "" : "es") running, stays open" : "working or open, stays open")
+        print(String(format: "%9@  %@ — %@", formatBytes(c.bytes), c.name, state))
+    }
+    if !done.isEmpty { print("\n\(done.count) finished chats holding \(formatBytes(done.reduce(0) { $0 + $1.bytes })). They reopen when you click them. Run `headroom chats --close` to close them now.") }
+
 case "clean":
     let freed = stop(report.leftovers.flatMap(\.procs))
     print(report.leftovers.isEmpty ? "Nothing to clean." : "Stopped \(report.leftovers.count) leftovers, freed \(formatBytes(freed)).")
