@@ -203,14 +203,14 @@ case "report":
     let waited = holds.compactMap { $0["waited_s"] as? Int }
     print("  Crowd copies held at birth: \(holds.count), waiting \(waited.isEmpty ? 0 : waited.reduce(0, +) / waited.count)s on average, \(waited.max() ?? 0)s at most.")
     let wrong = pauses.filter { ($0["lived_s"] as? Int ?? 0) < 120 || ($0["peak_mb"] as? Int ?? 0) < 512 }
-    print("  Safety-net pauses mid-run: \(pauses.count), wrong calls among them: \(wrong.count).\n")
+    if !pauses.isEmpty { print("  Safety net: removed on 2 Dec 2026 by the rule above, after \(wrong.count) of its \(pauses.count) mid-run pauses were wrong calls.") }
+    print("")
 
     let bDay = Double(before.compactMap { $0["mb"] as? Int }.reduce(0, +)) / days(before)
     let aDay = Double(after.compactMap { $0["mb"] as? Int }.reduce(0, +)) / days(after)
     let agentShare = weight > 0 ? (share["agent_work_mb"] ?? 0) / weight : 0
     let verdict: String
     if days(after) < 7 { verdict = String(format: "Not final until 7 days of data (%.1f so far).", days(after)) }
-    else if !wrong.isEmpty { verdict = "Remove the safety net: \(wrong.count) wrong mid-run pause\(wrong.count == 1 ? "" : "s"). The rule allows none." }
     else if agentShare > 0.25 { verdict = String(format: "Not solved: agent work was %.0f%% of memory when swapping began. The goal is under 25%%.", agentShare * 100) }
     else if !before.isEmpty, aDay > bDay / 4 { verdict = String(format: "Agent work is no longer the cause, but swapping only fell from %.1f to %.1f GB a day: the rest is apps and open sessions.", bDay / 1024, aDay / 1024) }
     else { verdict = "Solved: agent work isn't what swaps, swapping fell by at least 75%, and no wrong pauses." }

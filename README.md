@@ -30,7 +30,7 @@ Early, and honest about it. Every claim below has a passing check (see [proof](#
 
 **How it got here, from measurement.** Headroom used to pause big jobs midway through when memory ran short. A day of logs on a 16 GB Mac with a dozen agent sessions showed that was the wrong idea: 89 of its 101 would-pause calls hit a tool or quick task that Claude was waiting on, and the swapping it never touched came from crowds. One script started 48 copies of `claude -p`, each about 200 MB, and none was big enough to notice. So it was rebuilt around crowds: it never pauses a lone job, and holds extra copies of a crowd at birth.
 
-**Whether that solved it is being measured.** Headroom records every stretch of swapping and how much memory belonged to agent work, Claude sessions, the Claude app and everything else when it began. The rules were set before the new data came in. After 7 days: solved if agent work was under 25% of memory when swapping began, swap written per day fell by at least 75%, and the safety net never paused a quick task by mistake. `headroom report` shows the numbers and the verdict.
+**Whether that solved it is being measured.** Headroom records every stretch of swapping and how much memory belonged to agent work, Claude sessions, the Claude app and everything else when it began. The rules were set before the new data came in. After 7 days: solved if agent work was under 25% of memory when swapping began, swap written per day fell by at least 75%, and the safety net never paused a quick task by mistake. That last rule has already been decided: the safety net paused quick tasks 13 times in its first day, so it was removed. `headroom report` shows the numbers and the verdict.
 
 ## Install
 
@@ -130,7 +130,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 **The watcher: crowds.** A crowd is several copies of one program started by one parent: a script's 48 agents, `xargs -P`, a pool of workers. A copy's cost is its whole tree, so an agent counts together with the compiler it runs.
 1. **Extra copies start only when they fit.** The first copy always runs. Each further copy starts if the memory it will need is free; otherwise it waits from birth, before it has taken anything, and starts oldest first as room appears. What a copy needs comes from copies of the same crowd that have settled or finished, plus a 20% margin. Until one has shown its size, each new copy counts as 256 MB. Copies already running keep their expected growth reserved.
 2. **Every crowd keeps moving.** A crowd with nothing running always gets one copy back, so nothing waits forever.
-3. **Safety net.** If memory runs out anyway, or the Mac starts writing to swap, it pauses the newest crowd copy that's still growing and starts nothing new for a few seconds. Never an agent mid-task, and never a crowd's last running copy.
+3. **A brake, not a safety net.** If the Mac starts writing to swap, no new copies start for a few seconds. Nothing already running is ever paused. There used to be a safety net that paused the newest growing copy when memory looked short. By the rule set before the data came in (one wrong pause and it goes), it was removed: 13 of its 14 pauses froze a compile or script an agent was waiting on, and none came within 2 minutes of the Mac swapping.
 
 Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `SIGCONT` on exactly those.
 

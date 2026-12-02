@@ -6,7 +6,8 @@ import Foundation
 /// The rules were fixed before the new data came in, so the data can't be bent afterwards. After 7 days:
 /// - Not solved if agent work was over 25% of memory when swapping began (weighted by how much it swapped).
 /// - Remove the safety net if it made even one wrong mid-run pause (a process that lived under 2 minutes or
-///   never passed 512 MB: a tool or quick task, not a render or build).
+///   never passed 512 MB: a tool or quick task, not a render or build). Done 2 Dec 2026: 13 of 14 were wrong,
+///   and none came within 2 minutes of the Mac swapping.
 /// - Solved if neither, and swap written per day fell by at least 75% from before crowd holding.
 /// Records without "v": 2 come from before crowd holding and are the baseline.
 ///

@@ -32,6 +32,8 @@ public final class Governor {
         public internal(set) var tree: UInt64 = 0
         public internal(set) var treePeak: UInt64 = 0
         public internal(set) var growthPerSec: Double = 0
+        /// How fast it and everything it started are growing. A shell sits still while the program it ran fills memory.
+        public internal(set) var treeGrowthPerSec: Double = 0
         public internal(set) var cpuCores: Double = 0
         public internal(set) var state: State = .running
         public internal(set) var pausedAt: Date?
@@ -129,6 +131,7 @@ public final class Governor {
         return sorted[sorted.count * 9 / 10]
     }
     private var scans = 0
+    private var lastTick: Date?
     private let lockFD: Int32
 
     /// Returns nil if another governor (the app or `headroom govern`) is already running.
@@ -180,7 +183,18 @@ public final class Governor {
             memo[pid] = t
             return t
         }
-        for pid in next.keys { next[pid]!.tree = tree(pid); next[pid]!.treePeak = max(next[pid]!.treePeak, next[pid]!.tree) }
+        let dt = lastTick.map { now.timeIntervalSince($0) } ?? 0
+        lastTick = now
+        for pid in next.keys {
+            let before = next[pid]!.tree, after = tree(pid)
+            // Only for jobs seen last tick: a 3 GB job first seen at startup didn't grow 3 GB in a tenth of a second.
+            if dt > 0, dt < 30, jobs[pid]?.started == next[pid]!.started {
+                next[pid]!.treeGrowthPerSec = next[pid]!.state == .paused ? 0
+                    : 0.5 * next[pid]!.treeGrowthPerSec + 0.5 * (Double(after) - Double(before)) / dt
+            }
+            next[pid]!.tree = after
+            next[pid]!.treePeak = max(next[pid]!.treePeak, after)
+        }
         children = kids
 
         // A held job that stops counting as agent work must never drop off the list while stopped: nothing would
@@ -224,13 +238,12 @@ public final class Governor {
     static let growing = Double(20 << 20)   // bytes/s: still allocating
     /// A crowd copy whose size isn't known yet is counted as needing this much until it shows its size.
     static let unknownCost: Int64 = 256 << 20
-    static let hysteresis: Int64 = 256 << 20
 
     /// A job has "settled" once it has run half a second and all but stopped growing: under 5% of its
     /// size a second (a fixed speed would call a small job that loads slowly "done" halfway through).
     /// If it grows again later, the guess rises with it and the copies already let in reserve the difference.
     func settled(_ j: Job, now: Date) -> Bool {
-        now.timeIntervalSince1970 - j.started > 0.5 && j.growthPerSec < max(Double(1 << 20), Double(j.tree) / 20)
+        now.timeIntervalSince1970 - j.started > 0.5 && j.treeGrowthPerSec < max(Double(1 << 20), Double(j.tree) / 20)
     }
 
     /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
@@ -247,7 +260,6 @@ public final class Governor {
     private var squeezeLog: [(at: Date, bytes: UInt64)] = []
     private var lastSwapouts: UInt64?
     private var brakeUntil = Date.distantPast
-    private var lastNetPause = Date.distantPast
 
     /// While deciding, holds and starts are saved once at the end instead of once per copy
     /// (a crowd of 200 copies rewrote the file 200 times in one tick).
@@ -285,7 +297,7 @@ public final class Governor {
             return max(0, (c ?? Self.unknownCost) - Int64(j.tree))
         }
         for j in crowdJobs where j.seen && j.state == .running {
-            room -= max(need(j), Int64(max(0, j.growthPerSec) * 2))
+            room -= max(need(j), Int64(max(0, j.treeGrowthPerSec) * 2))
         }
         let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
         for (_, copies) in members where copies.count > 1 { for j in copies where !j.inCrowd { jobs[j.pid]?.inCrowd = true } }
@@ -293,16 +305,9 @@ public final class Governor {
         var runningIn = members.mapValues { $0.filter { $0.seen && $0.state == .running }.count }
         func othersRunning(_ j: Job) -> Bool { runningIn[j.crowd!]! - (j.seen && j.state == .running ? 1 : 0) > 0 }
 
-        // Safety net: estimates were wrong and memory is running out, or the Mac is swapping. Pause the
-        // newest crowd copy that is still growing. Never an agent mid-task, never a crowd's last runner.
-        if swapping || room < -Self.hysteresis, now.timeIntervalSince(lastNetPause) > 0.5,
-           let j = crowdJobs.filter({ $0.seen && $0.state == .running && !$0.isAgent && $0.growthPerSec > Self.growing && othersRunning($0) })
-                            .max(by: { $0.started < $1.started }) {
-            pause(j.pid, kind: "pause", why: swapping ? "the Mac started swapping" : "memory ran out")
-            runningIn[j.crowd!]! -= 1
-            lastNetPause = now; brakeUntil = max(brakeUntil, now.addingTimeInterval(3))
-            room += need(j)
-        }
+        // Nothing that is running is ever paused. A mid-run safety net used to pause the newest growing copy when
+        // memory looked short: 13 of its 14 pauses froze a compile or script an agent was waiting on, and none came
+        // within 2 minutes of the Mac swapping. Swapping now only stops new copies starting (the brake above).
 
         // Newcomers and waiting copies, oldest first. A copy starts if it fits, or if its crowd has
         // nothing else running (so every crowd always moves and nothing waits forever).
@@ -318,7 +323,7 @@ public final class Governor {
                 room -= n
             } else if !j.seen {
                 jobs[j.pid]?.seen = true
-                pause(j.pid, kind: "hold", why: "waiting for room: \(members[j.crowd!]!.count) copies of \(j.name) started at once")
+                hold(j.pid, why: "waiting for room: \(members[j.crowd!]!.count) copies of \(j.name) started at once")
             }
         }
     }
@@ -345,8 +350,8 @@ public final class Governor {
 
     // MARK: - Pause and resume
 
-    /// Stops a job and everything it started. `kind` is "hold" (at birth) or "pause" (the safety net).
-    func pause(_ pid: Int32, kind: String, why: String) {
+    /// Holds a newborn crowd copy and everything it started, before it has taken anything.
+    func hold(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .running else { return }
         var tree = [pid: j.started], stack = [pid]
         while let p = stack.popLast() {
@@ -356,8 +361,8 @@ public final class Governor {
         j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
         jobs[pid] = j
         if deciding { pausedChanged = true } else { savePaused() }
-        log("\(mode == .watch ? "Would \(kind)" : kind == "hold" ? "Holding" : "Paused") \(j.name) (\(formatBytes(j.tree))) — \(why)")
-        if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, kind) }
+        log("\(mode == .watch ? "Would hold" : "Holding") \(j.name) (\(formatBytes(j.tree))) — \(why)")
+        if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, "hold") }
         episodes.decisionMade(at: Date())
     }
 
