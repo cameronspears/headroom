@@ -97,15 +97,18 @@ public final class Governor {
     private let stateDir: URL
     private var pausedFile: URL { stateDir.appendingPathComponent("paused.json") }
     private var agentGroups: [Int32: Date] = [:]
-    private struct Key: Hashable { let pid: Int32; let sec: UInt64; let usec: UInt64; let c0: UInt64; let c1: UInt64 }
+    /// Which process a cached entry belongs to: start time and short name, since pids get reused and exec renames.
+    private struct Key: Equatable { let sec: UInt64; let usec: UInt64; let c0: UInt64; let c1: UInt64 }
     private struct Details {
         let path: String; let args: [String]; let agent: Bool
         let name: String; let signature: String
         /// A helper an app started for itself (browser tabs, renderers). Never ours to pause.
         let isApp: Bool
         let isProofJob: Bool
+        /// A `headroom run` batch: what it starts was admitted before it started.
+        let isRunner: Bool
     }
-    private var cache: [Key: Details] = [:]
+    private var cache: [Int32: (key: Key, details: Details)] = [:]
     private var lastInfo: [Int32: proc_bsdinfo] = [:]
     private let episodes = EpisodeRecorder()
     private var decisions: [Int32: (at: Date, mb: UInt64, mode: String, kind: String)] = [:]
@@ -131,7 +134,7 @@ public final class Governor {
 
     // MARK: - The loop
 
-    /// One look at the system and one round of decisions. Call ~10 times a second; it costs ~1 ms.
+    /// One look at the system and one round of decisions. Call ~10 times a second; `headroom bench-tick` measures its cost.
     public func tick() {
         status = MemoryStatus.read()
         let now = Date()
@@ -164,6 +167,7 @@ public final class Governor {
             return t
         }
         for pid in next.keys { next[pid]!.tree = tree(pid); next[pid]!.treePeak = max(next[pid]!.treePeak, next[pid]!.tree) }
+        children = kids
 
         for (pid, old) in jobs where next[pid]?.started != old.started {
             // A finished copy has shown its crowd's true size.
@@ -215,7 +219,18 @@ public final class Governor {
     private var brakeUntil = Date.distantPast
     private var lastNetPause = Date.distantPast
 
+    /// While deciding, holds and starts are saved once at the end instead of once per copy
+    /// (a crowd of 200 copies rewrote the file 200 times in one tick).
+    private var deciding = false, pausedChanged = false, pendingLog: [String] = []
+    /// Each job's children, from the last tick: lets a hold stop a copy's whole tree without searching every job.
+    private var children: [Int32: [Int32]] = [:]
     private func decide(now: Date) {
+        deciding = true
+        defer {
+            deciding = false
+            if pausedChanged { pausedChanged = false; savePaused() }
+            if !pendingLog.isEmpty { Self.appendLog(pendingLog); pendingLog = [] }
+        }
         let crowdJobs = jobs.values.filter { $0.crowd != nil }
         let swapping = Self.testBudget == nil && (lastSwapouts.map { status.swapouts > $0 + 64 } ?? false)
         lastSwapouts = status.swapouts
@@ -299,12 +314,12 @@ public final class Governor {
         guard var j = jobs[pid], j.state == .running else { return }
         var tree = [pid: j.started], stack = [pid]
         while let p = stack.popLast() {
-            for c in jobs.values where c.ppid == p && tree[c.pid] == nil { tree[c.pid] = c.started; stack.append(c.pid) }
+            for c in children[p] ?? [] where tree[c] == nil { if let cj = jobs[c] { tree[c] = cj.started; stack.append(c) } }
         }
         if mode == .enforce { guard kill(pid, SIGSTOP) == 0 else { return }; for c in tree.keys where c != pid { kill(c, SIGSTOP) } }
         j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
         jobs[pid] = j
-        savePaused()
+        if deciding { pausedChanged = true } else { savePaused() }
         log("\(mode == .watch ? "Would \(kind)" : kind == "hold" ? "Holding" : "Paused") \(j.name) (\(formatBytes(j.tree))) — \(why)")
         if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, kind) }
         episodes.decisionMade(at: Date())
@@ -315,7 +330,7 @@ public final class Governor {
         if mode == .enforce { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
         j.state = .running; j.pausedAt = nil; j.frozen = [:]
         jobs[pid] = j
-        savePaused()
+        if deciding { pausedChanged = true } else { savePaused() }
         log("\(mode == .watch ? "Would start" : "Started") \(j.name) — \(why)")
     }
 
@@ -342,13 +357,16 @@ public final class Governor {
     /// Tests log into their private folder, so they never clutter the log you read.
     private static let logURL = isRealApp ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom.log")
         : stateDir.appendingPathComponent("Headroom.log")
-    public static func appendLog(_ text: String) {
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(text)\n"
+    private static let stamp = ISO8601DateFormatter()
+    public static func appendLog(_ text: String) { appendLog([text]) }
+    static func appendLog(_ texts: [String]) {
+        let at = stamp.string(from: Date())
+        let line = texts.map { "\(at) \($0)\n" }.joined()
         if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
         else { try? Data(line.utf8).write(to: logURL) }
     }
     private func log(_ text: String) {
-        Self.appendLog(text)
+        if deciding { pendingLog.append(text) } else { Self.appendLog(text) }
         events.append(Event(date: Date(), text: text))
         if events.count > 100 { events.removeFirst(events.count - 100) }
     }
@@ -361,14 +379,21 @@ public final class Governor {
     /// that scripts start, like 48 copies of `claude -p`), plus jobs that were disowned (parent gone) but
     /// still carry the process group of the shell that started them. The sessions you opened are never
     /// included, and apps you open yourself are their own group leaders, so they never match.
+    private var lastScan: (pids: [Int32], scope: Int32?, result: [Lite]) = ([], nil, [])
     private func scanManaged() -> [Lite] {
         let uid = getuid(), me = getpid()
+        var result: [Lite] = []
         // Ask the kernel only about processes we haven't seen; refresh everything once a second
         // (parents change when a job is disowned, and pids get reused).
         scans += 1
         let full = scans % 10 == 0
+        let pids = Proc.myPids()
+        // Between full refreshes, known processes keep their last facts. So if no process started or ended,
+        // this scan would give exactly the last answer: reuse it. Most ticks end here.
+        if !full, pids == lastScan.pids, scope == lastScan.scope { return lastScan.result }
+        defer { lastScan = (pids, scope, result) }
         var info = [Int32: proc_bsdinfo](minimumCapacity: lastInfo.count + 32)
-        for pid in Proc.myPids() {
+        for pid in pids {
             if !full, let known = lastInfo[pid] { info[pid] = known }
             else if let i = Proc.bsdInfo(pid), i.pbi_uid == uid { info[pid] = i }
         }
@@ -388,15 +413,13 @@ public final class Governor {
         func underRunner(_ pid: Int32, depth: Int = 0) -> Bool {
             if let hit = runnerMemo[pid] { return hit }
             guard depth < 64, let i = info[pid], pid > 1 else { return false }
-            let d = details(pid, i)
-            let r = ((d.path as NSString).lastPathComponent == "headroom" && d.args.dropFirst().first == "run")
-                || underRunner(Int32(i.pbi_ppid), depth: depth + 1)
+            let r = details(pid, i).isRunner || underRunner(Int32(i.pbi_ppid), depth: depth + 1)
             runnerMemo[pid] = r
             return r
         }
 
         let now = Date()
-        var result: [Lite] = []
+        result = []
         // A session you opened: an agent that has a parent to itself (the Claude app gives each session its
         // own wrapper; each terminal tab has its own shell), or was opened by an app. Many agents under one
         // parent are a script's swarm, and agents started by agents are sub-agents: both are agent work.
@@ -415,22 +438,23 @@ public final class Governor {
             let crowd = ppid > 1 && !isSession(ppid) ? "\(ppid) \(d.signature)" : nil
             return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent)
         }
-        for (pid, i) in info where pid != me && !isSession(pid) && !underRunner(pid)
-            && !(Self.isRealApp && details(pid, i).isProofJob) { // keep proof jobs out of real learning, but never hide them from the watcher under test
-            let pgid = Int32(i.pbi_pgid)
-            if let parent = info[Int32(i.pbi_ppid)], details(Int32(i.pbi_ppid), parent).isApp { continue }
-            if details(pid, i).isApp, i.pbi_ppid == 1 { continue } // an app you opened
+        for (pid, i) in info where pid != me {
+            let ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
+            // Cheapest test first: almost every process is nowhere near an agent. All the tests below must pass
+            // anyway, so asking this one first changes no answer, only skips work.
+            let inTree = scope == nil && underAgent(ppid)
+            let disowned = ppid == 1 && pgid != pid && pgid > 1
+            if scope == nil, !inTree, !disowned, agentGroups[pgid] == nil, !isAgent(pid, i) { continue }
+            guard !isSession(pid), !underRunner(pid),
+                  !(Self.isRealApp && details(pid, i).isProofJob) else { continue } // keep proof jobs out of real learning, but never hide them from the watcher under test
+            if let parent = info[ppid], details(ppid, parent).isApp { continue }
+            if details(pid, i).isApp, ppid == 1 { continue } // an app you opened
             if let scope {
-                var cur = Int32(i.pbi_ppid), hops = 0, inside = false
+                var cur = ppid, hops = 0, inside = false
                 while cur > 1, hops < 64, let ci = info[cur] { if cur == scope { inside = true; break }; cur = Int32(ci.pbi_ppid); hops += 1 }
                 guard inside else { continue }
-                result.append(lite(pid, i))
-                continue
             }
-            let inTree = underAgent(Int32(i.pbi_ppid))
             if inTree { agentGroups[pgid] = now }
-            let disowned = i.pbi_ppid == 1 && pgid != pid && pgid > 1
-            guard inTree || disowned || agentGroups[pgid] != nil || isAgent(pid, i) else { continue }
             result.append(lite(pid, i))
         }
         agentGroups = agentGroups.filter { now.timeIntervalSince($0.value) < 6 * 3600 }
@@ -445,8 +469,8 @@ public final class Governor {
     private func details(_ pid: Int32, _ i: proc_bsdinfo) -> Details {
         var comm = i.pbi_comm
         let (c0, c1) = withUnsafeBytes(of: &comm) { ($0.load(as: UInt64.self), $0.load(fromByteOffset: 8, as: UInt64.self)) }
-        let key = Key(pid: pid, sec: i.pbi_start_tvsec, usec: i.pbi_start_tvusec, c0: c0, c1: c1)
-        if let hit = cache[key] { return hit }
+        let key = Key(sec: i.pbi_start_tvsec, usec: i.pbi_start_tvusec, c0: c0, c1: c1)
+        if let hit = cache[pid], hit.key == key { return hit.details }
         var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let path = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
         let args = Proc.arguments(pid)
@@ -454,9 +478,10 @@ public final class Governor {
         let agent = Self.agentMarkers.contains { cmd.contains($0) } || (path as NSString).lastPathComponent == "claude"
         let isApp = !agent && path.contains(".app/") && !Classify.devBundleMarkers.contains { path.contains($0) }
         let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args),
-                            isApp: isApp, isProofJob: ([path] + args).contains { $0.contains("/headroom-proof.") })
+                            isApp: isApp, isProofJob: ([path] + args).contains { $0.contains("/headroom-proof.") },
+                            isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run")
         if cache.count > 5000 { cache.removeAll() }
-        cache[key] = value
+        cache[pid] = (key, value)
         return value
     }
 

@@ -225,10 +225,15 @@ case "bench-report":
     print(String(format: "  of which reading processes: %.2f ms", Date().timeIntervalSince(t1) * 50))
 
 case "bench-tick":
+    // CPU spent per watcher tick, ticking every 0.1 s like the app (back-to-back ticks hide the real cost).
     guard let gov = Governor() else { exit(1) }
     gov.tick()
-    let t0 = Date(); let n = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "100") ?? 100; for _ in 0..<n { gov.tick() }
-    print(String(format: "tick: %.2f ms", Date().timeIntervalSince(t0) * 1000 / Double(n)))
+    let n = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "300") ?? 300
+    func cpu() -> Double { var t = timespec(); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return Double(t.tv_sec) * 1e3 + Double(t.tv_nsec) / 1e6 }
+    var ms: [Double] = []
+    for _ in 0..<n { usleep(100_000); let a = cpu(); gov.tick(); ms.append(cpu() - a) }
+    ms.sort()
+    print(String(format: "tick: %.3f ms CPU on average, median %.3f, p95 %.3f (%d ticks 0.1 s apart)", ms.reduce(0, +) / Double(n), ms[n / 2], ms[n * 95 / 100], n))
 
 case "run":
     // Run a batch: commands from stdin (one per line) or one command after `--`.

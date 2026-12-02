@@ -85,14 +85,15 @@ final class Model {
         }
     }
 
-    private var lastEventCount = 0
+    @ObservationIgnored private var lastEventCount = 0
     private func govern() {
         guard let governor else { return }
         governor.tick()
         let heavy = governor.jobs.values.filter { $0.peak >= 150 << 20 || $0.state == .paused }
             .sorted { ($0.state == .paused ? 1 : 0, $0.started) < ($1.state == .paused ? 1 : 0, $1.started) }
         // Only redraw when something a person would notice changed.
-        func shape(_ js: [Governor.Job]) -> [String] { js.map { "\($0.pid)\($0.state)\($0.footprint >> 26)" } }
+        struct Shape: Equatable { let pid: Int32; let state: Governor.State; let size: UInt64 }
+        func shape(_ js: [Governor.Job]) -> [Shape] { js.map { Shape(pid: $0.pid, state: $0.state, size: $0.footprint >> 26) } }
         if shape(heavy) != shape(agentJobs) { agentJobs = heavy }
         if governor.events.count != lastEventCount {
             lastEventCount = governor.events.count
@@ -102,7 +103,7 @@ final class Model {
         }
     }
 
-    private var ticks = 0
+    @ObservationIgnored private var ticks = 0
     private func tick() {
         ticks += 1
         attachGovernor()
