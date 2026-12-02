@@ -3,27 +3,44 @@ import Foundation
 
 /// Admission control for work that AI agents start.
 ///
-/// macOS shares memory fairly between everything, so when an agent starts eight heavy jobs at once,
-/// all eight fight, the Mac swaps, and everything slows to a crawl. The governor knows which processes
-/// are agent batch work and can wait. It keeps a reserve of memory free by pausing the newest jobs
-/// (SIGSTOP) and resuming them oldest-first as room appears, like a queue. It learns each kind of
-/// job's peak memory, so the next run is held back *before* it overshoots instead of after.
+/// What fills a 16 GB Mac is rarely one huge job. It's a crowd: an agent starts 48 copies of Claude,
+/// 8 Blenders or a pool of test workers at once, each one modest, together far more than fits.
+/// The governor finds crowds (copies of one program started by one parent) and decides when each
+/// extra copy may start: only once the memory it will need is free. Copies that don't fit wait
+/// from birth, before they've taken anything, and start oldest first as room appears.
+///
+/// It never touches a lone job, however big: freezing work that is already running frees nothing,
+/// and the log showed it was the wrong call 89 times in 101. Your own sessions and apps are never touched.
 public final class Governor {
     public enum State: String, Codable { case running, paused }
 
     public struct Job: Codable, Identifiable {
         public let pid: Int32
+        public let ppid: Int32
         public let started: TimeInterval
-        public let name: String
-        public let signature: String
+        // These can change once, when a starting shell turns into the program it runs. It stays the same job,
+        // so a copy held as a shell is still held, and tracked, as the program.
+        public internal(set) var name: String
+        public internal(set) var signature: String
+        /// Copies of one program started by one parent. Nil for jobs that can't be part of a crowd.
+        public internal(set) var crowd: String?
+        /// An agent started by another agent or a script (like `claude -p`). Held only at birth, never mid-task.
+        public internal(set) var isAgent: Bool
         public internal(set) var footprint: UInt64 = 0
         public internal(set) var peak: UInt64 = 0
+        /// This job plus everything it started.
+        public internal(set) var tree: UInt64 = 0
+        public internal(set) var treePeak: UInt64 = 0
         public internal(set) var growthPerSec: Double = 0
         public internal(set) var cpuCores: Double = 0
         public internal(set) var state: State = .running
         public internal(set) var pausedAt: Date?
         public internal(set) var runSeconds: Double = 0
         public internal(set) var waitSeconds: Double = 0
+        /// Decided at first sight: crowd copies are let in or held; everything else just runs.
+        var seen = false
+        /// What was stopped along with it (it and its children), so exactly those are resumed.
+        var frozen: [Int32: TimeInterval] = [:]
         var cpuNanos: UInt64 = 0
         var sampledAt: Date = .distantPast
         public var id: Int32 { pid }
@@ -39,14 +56,14 @@ public final class Governor {
     public var reserveBytes: UInt64
     /// When set, govern only this process and what it starts (for `headroom run` and tests).
     public var scope: Int32?
-    /// watch: decide and log, but never pause anything. enforce: actually pause and resume.
+    /// watch: decide and log, but never pause anything. enforce: actually hold and release.
     public enum Mode: String { case watch, enforce }
-    public var mode: Mode = .watch {
+    public var mode: Mode = .enforce {
         didSet {
             guard mode != oldValue else { return }
             if mode == .watch { resumeAll(reason: "switched to watching") }
             else { for (pid, j) in jobs where j.state == .paused { jobs[pid]?.state = .running; jobs[pid]?.pausedAt = nil } }
-            log(mode == .watch ? "Watching only: decisions are logged, nothing is paused" : "Holding back agent jobs for real")
+            log(mode == .watch ? "Watching only: decisions are logged, nothing is held" : "Holding back crowds for real")
         }
     }
     public private(set) var jobs: [Int32: Job] = [:]
@@ -60,7 +77,6 @@ public final class Governor {
     /// 80% of what's truly free: using all of it still makes macOS push other apps out (measured: 2.5 GB/min
     /// of other apps' swap). Minus anything macOS has squeezed out of other apps since `squeezedSince`'s
     /// baseline, because that memory appeared by pushing someone else out, not by being freed.
-    /// Starvation is prevented elsewhere: a lone big job always runs, and nothing waits over 2 minutes.
     public static func plannable(_ s: MemoryStatus, squeezedSince: UInt64 = 0) -> Int64 {
         Int64(s.availableBytes) * 4 / 5 - Int64(squeezedSince)
     }
@@ -68,13 +84,16 @@ public final class Governor {
     /// in a private folder and never touch what Headroom has learned about real work.
     /// The real app (default state folder), as opposed to a test copy with HEADROOM_STATE_DIR set.
     static let isRealApp = ProcessInfo.processInfo.environment["HEADROOM_STATE_DIR"] == nil
+    /// Tests only: pretend agent work has exactly this much memory, so a small, safe crowd can prove
+    /// the same decisions a real one would get, on any Mac, without ever filling real memory.
+    static let testBudget: Int64? = isRealApp ? nil
+        : ProcessInfo.processInfo.environment["HEADROOM_TEST_BUDGET_MB"].flatMap { Int64($0) }.map { $0 << 20 }
     public static let stateDir: URL = {
         let dir = ProcessInfo.processInfo.environment["HEADROOM_STATE_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Headroom")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
-    static let hysteresis: Int64 = 512 << 20
     private let stateDir: URL
     private var pausedFile: URL { stateDir.appendingPathComponent("paused.json") }
     private var agentGroups: [Int32: Date] = [:]
@@ -84,21 +103,24 @@ public final class Governor {
         let name: String; let signature: String
         /// A helper an app started for itself (browser tabs, renderers). Never ours to pause.
         let isApp: Bool
-        var isProofJob: Bool { ([path] + args).contains { $0.contains("/headroom-proof.") } }
+        let isProofJob: Bool
     }
     private var cache: [Key: Details] = [:]
-    private var lastProgress = Date()
     private var lastInfo: [Int32: proc_bsdinfo] = [:]
     private let episodes = EpisodeRecorder()
-    private var decisions: [Int32: (at: Date, mb: UInt64, mode: String)] = [:]
+    private var decisions: [Int32: (at: Date, mb: UInt64, mode: String, kind: String)] = [:]
+    /// The biggest a copy in each crowd has been, kept after copies finish (that's when they're done growing).
+    private var crowdPeaks: [String: (peak: UInt64, seen: Date)] = [:]
     private var scans = 0
     private let lockFD: Int32
 
     /// Returns nil if another governor (the app or `headroom govern`) is already running.
     public init?(reserveBytes: UInt64? = nil) {
         stateDir = Governor.stateDir
-        lockFD = open(stateDir.appendingPathComponent("governor.lock").path, O_CREAT | O_RDWR, 0o644)
-        guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { return nil }
+        let fd = open(stateDir.appendingPathComponent("governor.lock").path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
+        lockFD = fd
         let total = MemoryStatus.read().totalBytes
         self.reserveBytes = reserveBytes ?? Governor.defaultReserve(total)
         profiles = Profiles()
@@ -113,124 +135,140 @@ public final class Governor {
     public func tick() {
         status = MemoryStatus.read()
         let now = Date()
-        episodes.tick(status, agentPids: Set(jobs.keys), now: now)
+        episodes.tick(status, agentPids: Set(jobs.keys), held: jobs.values.filter { $0.state == .paused }.count, now: now)
         var next: [Int32: Job] = [:]
         for lite in scanManaged() {
             var job: Job
-            if let old = jobs[lite.pid], old.started == lite.started, old.signature == lite.signature { job = old } else {
-                job = Job(pid: lite.pid, started: lite.started, name: lite.name, signature: lite.signature)
+            if let old = jobs[lite.pid], old.started == lite.started {
+                job = old
+                (job.name, job.signature, job.crowd, job.isAgent) = (lite.name, lite.signature, lite.crowd, lite.isAgent)
+            } else {
+                job = Job(pid: lite.pid, ppid: lite.ppid, started: lite.started, name: lite.name, signature: lite.signature,
+                          crowd: lite.crowd, isAgent: lite.isAgent)
+                // Only a newborn can be held. Anything older when first seen (say, when Headroom starts) has
+                // already begun its work, and holding it would be freezing it mid-task.
+                job.seen = now.timeIntervalSince1970 - lite.started > 1
                 setpriority(PRIO_PROCESS, id_t(lite.pid), 5) // let your own apps win the CPU
             }
             sample(&job, now: now)
             next[lite.pid] = job
         }
-        // Learn from every job that finished, light or heavy, so the next run needs no guessing.
-        // Learn only from jobs that had finished growing. One killed halfway through filling memory
-        // would teach "this job is small", and the next batch would overshoot.
-        for (pid, old) in jobs where (next[pid] == nil || next[pid]?.started != old.started || next[pid]?.signature != old.signature)
-            && old.peak > 0 && old.growthPerSec < Self.growing {
-            let cores = old.runSeconds > 0.5 ? Double(old.cpuNanos) / 1e9 / old.runSeconds : nil
-            if profiles.record(old.signature, peak: old.peak, cores: cores, seconds: old.runSeconds,
-                               waited: old.waitSeconds), old.peak >= Self.heavyBytes {
-                log("Learned: \(old.name) needs about \(formatBytes(old.peak))")
+        // Each job's whole tree: a crowd copy's cost includes what it starts (a Claude and its compiler).
+        var kids: [Int32: [Int32]] = [:]
+        for j in next.values { kids[j.ppid, default: []].append(j.pid) }
+        var memo: [Int32: UInt64] = [:]
+        func tree(_ pid: Int32, _ depth: Int = 0) -> UInt64 {
+            if let m = memo[pid] { return m }
+            let t = (next[pid]?.footprint ?? 0) + (depth < 64 ? (kids[pid] ?? []).reduce(0) { $0 + tree($1, depth + 1) } : 0)
+            memo[pid] = t
+            return t
+        }
+        for pid in next.keys { next[pid]!.tree = tree(pid); next[pid]!.treePeak = max(next[pid]!.treePeak, next[pid]!.tree) }
+
+        for (pid, old) in jobs where next[pid]?.started != old.started {
+            // A finished copy has shown its crowd's true size.
+            if let c = old.crowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }
+            // Learn from jobs big enough to matter, and only once they'd finished growing. One killed halfway
+            // through filling memory would teach "this job is small", and the next crowd would overshoot.
+            if old.peak >= Profiles.worthLearning, old.growthPerSec < Self.growing {
+                let cores = old.runSeconds > 0.5 ? Double(old.cpuNanos) / 1e9 / old.runSeconds : nil
+                if profiles.record(old.signature, peak: old.peak, cores: cores, seconds: old.runSeconds,
+                                   waited: old.waitSeconds), old.peak >= Self.heavyBytes {
+                    log("Learned: \(old.name) needs about \(formatBytes(old.peak))")
+                }
+            }
+            // How each hold or pause turned out, for `headroom report`.
+            if let d = decisions.removeValue(forKey: pid) {
+                Measure.append("decisions.jsonl", ["at": d.at.timeIntervalSince1970, "name": old.name, "mode": d.mode,
+                    "kind": d.kind, "mb_at_decision": Int(d.mb >> 20), "peak_mb": Int(old.treePeak >> 20),
+                    "waited_s": Int(old.waitSeconds), "lived_s": Int(now.timeIntervalSince1970 - old.started), "v": 2])
             }
         }
         profiles.saveIfNeeded()
-        // How each "would pause" turned out: a short life or a small peak means it was the wrong call.
-        for (pid, old) in jobs where next[pid]?.started != old.started {
-            guard let d = decisions.removeValue(forKey: pid) else { continue }
-            Measure.append("decisions.jsonl", ["at": d.at.timeIntervalSince1970, "name": old.name, "mode": d.mode,
-                "mb_at_decision": Int(d.mb >> 20), "peak_mb": Int(old.peak >> 20),
-                "lived_s": Int(now.timeIntervalSince1970 - old.started)])
-        }
+        crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
         jobs = next
-        if jobs.values.contains(where: { $0.state == .running && $0.cpuCores > 0.1 }) { lastProgress = now }
         decide(now: now)
     }
 
     static let growing = Double(20 << 20)   // bytes/s: still allocating
-    /// Nothing smaller than this is ever paused. Claude waits on small tools (CLIs, hooks), and
-    /// freezing one stalls a whole session. The governor is for render- and build-sized work.
-    static let pauseMin: UInt64 = 256 << 20
-    /// The longest any job waits. After this it's let back in, so nothing can starve.
-    static let maxWait: TimeInterval = 120
-    /// A job has "settled" once it has run a second and stopped growing. Its size is then a good guess.
+    /// A crowd copy whose size isn't known yet is counted as needing this much until it shows its size.
+    static let unknownCost: Int64 = 256 << 20
+    static let hysteresis: Int64 = 256 << 20
+
+    /// A job has "settled" once it has run half a second and all but stopped growing: under 5% of its
+    /// size a second (a fixed speed would call a small job that loads slowly "done" halfway through).
+    /// If it grows again later, the guess rises with it and the copies already let in reserve the difference.
     func settled(_ j: Job, now: Date) -> Bool {
-        now.timeIntervalSince1970 - j.started > 1 && j.growthPerSec < Self.growing
+        now.timeIntervalSince1970 - j.started > 0.5 && j.growthPerSec < max(Double(1 << 20), Double(j.tree) / 20)
     }
 
-    // The watcher judges only what each job is using right now. It never acts on learned sizes:
-    // one program name covers wildly different work (`node` runs a 5 MB script one minute and an
-    // 865 MB build the next), so a past peak can't say whether this copy is big. Learned sizes are
-    // only trusted inside `headroom run`, where the exact command is known.
-
-    /// Expected size of a job, from a copy of the same program that is running now and has settled.
-    func estimate(_ j: Job, now: Date) -> UInt64? {
-        let peers = jobs.values.filter { $0.signature == j.signature && $0.state == .running && settled($0, now: now) }
-        return peers.map(\.peak).max().map { $0 + $0 / 5 }
+    /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
+    /// (running and settled, or finished), then what this program has needed before. Nil if nothing is known.
+    func cost(_ crowd: String, _ signature: String, now: Date) -> Int64? {
+        let live = jobs.values.filter { $0.crowd == crowd && $0.state == .running && settled($0, now: now) }.map(\.treePeak).max()
+        if let seen = [live, crowdPeaks[crowd]?.peak].compactMap({ $0 }).max() { return Int64(seen) * 6 / 5 }
+        return profiles.peak(signature).map { Int64($0) * 6 / 5 }
     }
 
-    /// How much more memory a running job is still expected to take: about 2 more seconds at its current pace.
-    func expectedGrowth(_ j: Job, now: Date) -> Int64 { Int64(max(0, j.growthPerSec) * 2) }
-
-    /// Big means big right now. Nothing smaller is ever paused, whatever its name has done before.
-    func isHeavy(_ j: Job) -> Bool { j.footprint >= Self.pauseMin }
-
-    private var lastResume = Date.distantPast
     private var squeezedAtStart: UInt64?
     private var lastSwapouts: UInt64?
     private var brakeUntil = Date.distantPast
+    private var lastNetPause = Date.distantPast
 
     private func decide(now: Date) {
-        let reserve = Int64(reserveBytes)
-        var running: [Job] { jobs.values.filter { $0.state == .running }.sorted { $0.started < $1.started } }
-        // Hard evidence beats any forecast: if pages are being written to swap right now, brake.
-        let swapping = lastSwapouts.map { status.swapouts > $0 + 64 } ?? false
+        let crowdJobs = jobs.values.filter { $0.crowd != nil }
+        let swapping = Self.testBudget == nil && (lastSwapouts.map { status.swapouts > $0 + 64 } ?? false)
         lastSwapouts = status.swapouts
         if swapping { brakeUntil = now.addingTimeInterval(3) }
-        // Squeezing is counted from when big jobs started running; the baseline resets when none are.
-        if squeezedAtStart == nil || !running.contains(where: isHeavy) { squeezedAtStart = status.squeezedBytes }
+        if crowdJobs.isEmpty { squeezedAtStart = nil; return }
+
+        // The room left: what's plannable, minus what every running crowd copy may still grow into.
+        if squeezedAtStart == nil { squeezedAtStart = status.squeezedBytes }
         let squeezed = status.squeezedBytes > squeezedAtStart! ? status.squeezedBytes - squeezedAtStart! : 0
-        let budget = Self.plannable(status, squeezedSince: squeezed) - reserve
-            - running.reduce(0) { $0 + expectedGrowth($1, now: now) }
-        func heavyRunning(except pid: Int32) -> Bool { running.contains { $0.pid != pid && isHeavy($0) } }
-        var acted = false
+        var room: Int64
+        if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
+        else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) }
+        var costs: [String: Int64?] = [:]
+        func need(_ j: Job) -> Int64 {
+            let c = costs[j.crowd!] ?? cost(j.crowd!, j.signature, now: now)
+            costs[j.crowd!] = c
+            return max(0, (c ?? Self.unknownCost) - Int64(j.tree))
+        }
+        for j in crowdJobs where j.seen && j.state == .running {
+            room -= max(need(j), Int64(max(0, j.growthPerSec) * 2))
+        }
+        let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
+        // How many copies of each crowd are running now; kept current as copies are let in or held below.
+        var runningIn = members.mapValues { $0.filter { $0.seen && $0.state == .running }.count }
+        func othersRunning(_ j: Job) -> Bool { runningIn[j.crowd!]! - (j.seen && j.state == .running ? 1 : 0) > 0 }
 
-        // 1. Several copies of a program growing at once: once a later copy proves big while an earlier
-        //    one is still growing, it waits until the earlier one shows how big it gets.
-        var growingNames: Set<String> = []
-        for j in running where isHeavy(j) && !settled(j, now: now) {
-            if growingNames.contains(j.signature) {
-                pause(j.pid, why: "waiting to see how much memory the first copy needs"); acted = true
-            } else { growingNames.insert(j.signature) }
+        // Safety net: estimates were wrong and memory is running out, or the Mac is swapping. Pause the
+        // newest crowd copy that is still growing. Never an agent mid-task, never a crowd's last runner.
+        if swapping || room < -Self.hysteresis, now.timeIntervalSince(lastNetPause) > 0.5,
+           let j = crowdJobs.filter({ $0.seen && $0.state == .running && !$0.isAgent && $0.growthPerSec > Self.growing && othersRunning($0) })
+                            .max(by: { $0.started < $1.started }) {
+            pause(j.pid, kind: "pause", why: swapping ? "the Mac started swapping" : "memory ran out")
+            runningIn[j.crowd!]! -= 1
+            lastNetPause = now; brakeUntil = max(brakeUntil, now.addingTimeInterval(3))
+            room += need(j)
         }
 
-        // 2. Emergency: memory won't fit what's growing, or the Mac is swapping. Pause the newest big job
-        //    that is still growing (pausing one that has finished allocating frees nothing). One per tick.
-        if budget < 0 || swapping, running.filter(isHeavy).count > 1,
-           let j = running.last(where: { isHeavy($0) && $0.growthPerSec > Self.growing }) {
-            pause(j.pid, why: swapping ? "the Mac started swapping" : "only \(formatBytes(status.availableBytes)) truly free"); acted = true
-        }
-
-        // 3. Resume the longest-waiting job when it fits. One at a time, with a short gap so the last
-        //    decision shows up in the numbers before the next. Nothing waits more than 2 minutes.
-        let oldestWait = jobs.values.compactMap(\.pausedAt).min().map { now.timeIntervalSince($0) } ?? 0
-        let stalled = now.timeIntervalSince(lastProgress) > 10 || oldestWait > Self.maxWait
-        guard !acted, now > brakeUntil || stalled, now.timeIntervalSince(lastResume) > 0.3 || stalled,
-              let j = jobs.values.filter({ $0.state == .paused }).min(by: { ($0.pausedAt ?? now) < ($1.pausedAt ?? now) })
-        else { return }
-        let nothingRunning = !heavyRunning(except: j.pid)
-        let fits: Bool
-        if let est = estimate(j, now: now) {
-            fits = Int64(est) - Int64(j.footprint) < budget - Self.hysteresis
-        } else {
-            // Size unknown and a copy is still growing: wait for it to show its size.
-            fits = !running.contains { $0.signature == j.signature && isHeavy($0) } && budget > Self.hysteresis * 2
-        }
-        if nothingRunning || stalled || fits {
-            resume(j.pid, why: oldestWait > Self.maxWait ? "waited 2 minutes, its turn regardless"
-                   : stalled ? "running jobs were stuck waiting" : nothingRunning ? "its turn" : "room for it now")
-            lastResume = now; lastProgress = now
+        // Newcomers and waiting copies, oldest first. A copy starts if it fits, or if its crowd has
+        // nothing else running (so every crowd always moves and nothing waits forever).
+        let braking = now < brakeUntil
+        for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
+            let n = need(j)
+            let alone = !othersRunning(j)
+            let fits = !braking && n <= room
+            if alone || fits {
+                if j.state == .paused { resume(j.pid, why: alone ? "nothing else in its group is running" : "room for it now") }
+                jobs[j.pid]?.seen = true
+                runningIn[j.crowd!]! += 1
+                room -= n
+            } else if !j.seen {
+                jobs[j.pid]?.seen = true
+                pause(j.pid, kind: "hold", why: "waiting for room: \(members[j.crowd!]!.count) copies of \(j.name) started at once")
+            }
         }
     }
 
@@ -256,24 +294,29 @@ public final class Governor {
 
     // MARK: - Pause and resume
 
-    public func pause(_ pid: Int32, why: String) {
+    /// Stops a job and everything it started. `kind` is "hold" (at birth) or "pause" (the safety net).
+    func pause(_ pid: Int32, kind: String, why: String) {
         guard var j = jobs[pid], j.state == .running else { return }
-        if mode == .enforce { guard kill(pid, SIGSTOP) == 0 else { return } }
-        j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0
+        var tree = [pid: j.started], stack = [pid]
+        while let p = stack.popLast() {
+            for c in jobs.values where c.ppid == p && tree[c.pid] == nil { tree[c.pid] = c.started; stack.append(c.pid) }
+        }
+        if mode == .enforce { guard kill(pid, SIGSTOP) == 0 else { return }; for c in tree.keys where c != pid { kill(c, SIGSTOP) } }
+        j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
         jobs[pid] = j
         savePaused()
-        log("\(mode == .watch ? "Would pause" : "Paused") \(j.name) (\(formatBytes(j.footprint))) — \(why)")
-        if decisions[pid] == nil { decisions[pid] = (Date(), j.footprint, mode.rawValue) }
+        log("\(mode == .watch ? "Would \(kind)" : kind == "hold" ? "Holding" : "Paused") \(j.name) (\(formatBytes(j.tree))) — \(why)")
+        if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, kind) }
         episodes.decisionMade(at: Date())
     }
 
     public func resume(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .paused else { return }
-        if mode == .enforce { kill(pid, SIGCONT) }
-        j.state = .running; j.pausedAt = nil
+        if mode == .enforce { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
+        j.state = .running; j.pausedAt = nil; j.frozen = [:]
         jobs[pid] = j
         savePaused()
-        log("\(mode == .watch ? "Would resume" : "Resumed") \(j.name) — \(why)")
+        log("\(mode == .watch ? "Would start" : "Started") \(j.name) — \(why)")
     }
 
     public func resumeAll(reason: String) {
@@ -292,11 +335,13 @@ public final class Governor {
     }
 
     private func savePaused() {
-        let list = mode == .watch ? [] : jobs.values.filter { $0.state == .paused }.map { [Double($0.pid), $0.started] }
+        let list = mode == .watch ? [] : jobs.values.filter { $0.state == .paused }.flatMap { $0.frozen.map { [Double($0.key), $0.value] } }
         try? JSONEncoder().encode(list).write(to: pausedFile, options: .atomic)
     }
 
-    private static let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom.log")
+    /// Tests log into their private folder, so they never clutter the log you read.
+    private static let logURL = isRealApp ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom.log")
+        : stateDir.appendingPathComponent("Headroom.log")
     private func log(_ text: String) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(text)\n"
         if let h = try? FileHandle(forWritingTo: Self.logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
@@ -307,11 +352,12 @@ public final class Governor {
 
     // MARK: - Who counts as agent work
 
-    struct Lite { let pid: Int32; let started: TimeInterval; let name: String; let signature: String }
+    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: String?; let isAgent: Bool }
 
-    /// Processes started by an AI agent: anything below an agent in the process tree, plus jobs that were
-    /// disowned (parent gone) but still carry the process group of the shell that started them.
-    /// Apps you open yourself are their own group leaders, so they never match.
+    /// Processes started by an AI agent: anything below an agent in the process tree (including agents
+    /// that scripts start, like 48 copies of `claude -p`), plus jobs that were disowned (parent gone) but
+    /// still carry the process group of the shell that started them. The sessions you opened are never
+    /// included, and apps you open yourself are their own group leaders, so they never match.
     private func scanManaged() -> [Lite] {
         let uid = getuid(), me = getpid()
         // Ask the kernel only about processes we haven't seen; refresh everything once a second
@@ -348,7 +394,25 @@ public final class Governor {
 
         let now = Date()
         var result: [Lite] = []
-        for (pid, i) in info where pid != me && !isAgent(pid, i) && !underRunner(pid)
+        // A session you opened: an agent that has a parent to itself (the Claude app gives each session its
+        // own wrapper; each terminal tab has its own shell), or was opened by an app. Many agents under one
+        // parent are a script's swarm, and agents started by agents are sub-agents: both are agent work.
+        // A session's own tool calls are never a crowd (Claude waits on each one); copies further down are.
+        var agentsUnder: [Int32: Int] = [:]
+        for (pid, i) in info where isAgent(pid, i) { agentsUnder[Int32(i.pbi_ppid), default: 0] += 1 }
+        func isSession(_ pid: Int32) -> Bool {
+            guard let i = info[pid], isAgent(pid, i) else { return false }
+            let ppid = Int32(i.pbi_ppid)
+            if underAgent(ppid) { return false }
+            guard ppid > 1, let parent = info[ppid], !details(ppid, parent).isApp else { return true }
+            return agentsUnder[ppid, default: 0] < 2
+        }
+        func lite(_ pid: Int32, _ i: proc_bsdinfo) -> Lite {
+            let d = details(pid, i), ppid = Int32(i.pbi_ppid)
+            let crowd = ppid > 1 && !isSession(ppid) ? "\(ppid) \(d.signature)" : nil
+            return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent)
+        }
+        for (pid, i) in info where pid != me && !isSession(pid) && !underRunner(pid)
             && !(Self.isRealApp && details(pid, i).isProofJob) { // keep proof jobs out of real learning, but never hide them from the watcher under test
             let pgid = Int32(i.pbi_pgid)
             if let parent = info[Int32(i.pbi_ppid)], details(Int32(i.pbi_ppid), parent).isApp { continue }
@@ -357,22 +421,20 @@ public final class Governor {
                 var cur = Int32(i.pbi_ppid), hops = 0, inside = false
                 while cur > 1, hops < 64, let ci = info[cur] { if cur == scope { inside = true; break }; cur = Int32(ci.pbi_ppid); hops += 1 }
                 guard inside else { continue }
-                let d = details(pid, i)
-                result.append(Lite(pid: pid, started: startTime(i), name: d.name, signature: d.signature))
+                result.append(lite(pid, i))
                 continue
             }
             let inTree = underAgent(Int32(i.pbi_ppid))
             if inTree { agentGroups[pgid] = now }
             let disowned = i.pbi_ppid == 1 && pgid != pid && pgid > 1
-            guard inTree || disowned || agentGroups[pgid] != nil else { continue }
-            let d = details(pid, i)
-            result.append(Lite(pid: pid, started: startTime(i), name: d.name, signature: d.signature))
+            guard inTree || disowned || agentGroups[pgid] != nil || isAgent(pid, i) else { continue }
+            result.append(lite(pid, i))
         }
         agentGroups = agentGroups.filter { now.timeIntervalSince($0.value) < 6 * 3600 }
         return result
     }
 
-    private static let agentMarkers = ["/claude-code/", "@anthropic-ai/claude-code", "@openai/codex", "/codex", "gemini-cli", "cursor-agent", "opencode"]
+    static let agentMarkers = ["/claude-code/", "@anthropic-ai/claude-code", "@openai/codex", "/codex", "gemini-cli", "cursor-agent", "opencode"]
 
     private func isAgent(_ pid: Int32, _ i: proc_bsdinfo) -> Bool { details(pid, i).agent }
 
@@ -388,7 +450,8 @@ public final class Governor {
         let cmd = ([path] + args.prefix(2)).joined(separator: " ")
         let agent = Self.agentMarkers.contains { cmd.contains($0) } || (path as NSString).lastPathComponent == "claude"
         let isApp = !agent && path.contains(".app/") && !Classify.devBundleMarkers.contains { path.contains($0) }
-        let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args), isApp: isApp)
+        let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args),
+                            isApp: isApp, isProofJob: ([path] + args).contains { $0.contains("/headroom-proof.") })
         if cache.count > 5000 { cache.removeAll() }
         cache[key] = value
         return value

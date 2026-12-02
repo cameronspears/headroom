@@ -36,15 +36,9 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
         let fit = max(1, Int(spare / max(p.peak, 1)))
         lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. About \(fit) can run at once right now.")
     }
-    // Several things launched at once (`&`, xargs -P, parallel) is exactly what `headroom run` is for.
-    let parallel = command.contains(" & ") || command.contains("&\n") || command.hasSuffix("&")
-        || command.contains("xargs -P") || command.contains("parallel ")
-    let usesRunner = command.contains("headroom run")
-    guard !lines.isEmpty || (parallel && !usesRunner) else { return nil }
-    if !usesRunner && (parallel || !heavy.isEmpty) {
-        let me = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
-        lines.append("To run several heavy jobs, pipe one command per line into `\(me) run` instead of starting them in parallel: it runs as many as fit in memory, at the batch size that finishes fastest, and prints progress. Example: printf '%s\\n' 'cmd a' 'cmd b' | \(me) run. Use run_in_background for long batches.")
-    }
+    // No advice to use `headroom run` for parallel launches: the watcher now holds crowds on its own,
+    // and in a week of logs only 3 of the 15 sessions told about it ever used it.
+    guard !lines.isEmpty else { return nil }
     return "Headroom: " + lines.joined(separator: " ")
 }
 
@@ -139,51 +133,58 @@ case "hook":
     var said: [String] = []
     if note?.contains("Memory is tight") == true { said.append("tight") }
     if note?.contains("peaks at") == true { said.append("heavy") }
-    if note?.contains("pipe one command") == true { said.append("advice") }
     // Sessions working on Headroom itself are marked, so building Headroom doesn't skew its own numbers.
     let dev = ((input?["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" }) ?? false
     Measure.append("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
                                   "said": said, "used_run": command.contains("headroom run"), "dev": dev])
 
 case "report":
-    // The week-long measurement, judged by the rules fixed in Measure.swift before any data came in.
-    let episodes = Measure.read("episodes.jsonl"), decisions = Measure.read("decisions.jsonl")
-    let hooks = Measure.read("hook.jsonl").filter { ($0["dev"] as? Bool) != true }
-    let times = (episodes + decisions + hooks).compactMap { $0["at"] as? Double }
-    guard let start = times.min() else { print("No measurements yet. Headroom records swap episodes, watcher decisions and hook use as you work."); exit(0) }
-    let days = max(Date().timeIntervalSince1970 - start, 3600) / 86400
-    func perDay(_ n: Int) -> String { String(format: "%.1f a day", Double(n) / days) }
-    print(String(format: "Measured for %.1f days (the verdict is final after 7).\n", days))
-
-    let mb = episodes.compactMap { $0["mb"] as? Int }
-    print("Swap episodes: \(episodes.count) (\(perDay(episodes.count))), \(mb.reduce(0, +)) MB written in all, biggest \(mb.max() ?? 0) MB.")
-    var causes: [String: Int] = [:]
-    for e in episodes { for t in ((e["top"] as? [[String: Any]]) ?? []).prefix(3) {
-        let name = (t["name"] as? String ?? "?") + ((t["agent"] as? Bool) == true ? " (agent job)" : "")
-        causes[name, default: 0] += 1 } }
-    if !causes.isEmpty {
-        print("  Most often among the 3 biggest at the time: " + causes.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+    // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
+    let all = Measure.read("episodes.jsonl"), decisions = Measure.read("decisions.jsonl").filter { $0["v"] as? Int == 2 }
+    let before = all.filter { $0["v"] == nil }, after = all.filter { $0["v"] as? Int == 2 }
+    func days(_ e: [[String: Any]]) -> Double {
+        let t = e.compactMap { $0["at"] as? Double }
+        return max((t.max() ?? 0) - (t.min() ?? 0), 3600) / 86400
     }
-    let reacted = episodes.filter { ($0["watcher_reacted"] as? Bool) == true }.count
-    print("  The watcher reacted to \(reacted) of them (\(perDay(reacted))).\n")
+    func line(_ name: String, _ e: [[String: Any]]) {
+        let d = days(e), mb = e.compactMap { $0["mb"] as? Int }.reduce(0, +)
+        print(String(format: "%@ %d swap episodes over %.1f days: %.0f a day, %.1f GB written to disk a day.",
+                     name, e.count, d, Double(e.count) / d, Double(mb) / 1024 / d))
+    }
+    guard !all.isEmpty else { print("No measurements yet. Headroom records each stretch of swapping and who was using memory."); exit(0) }
+    if !before.isEmpty { line("Before crowd holding:", before) }
+    guard !after.isEmpty else { print("After crowd holding: no swap episodes recorded yet."); exit(0) }
+    line("After crowd holding: ", after)
 
-    let wrong = decisions.filter { (($0["lived_s"] as? Int) ?? 0) < 120 || (($0["peak_mb"] as? Int) ?? 0) < 512 }
-    print("Would-pause decisions that have finished: \(decisions.count). Wrong calls (lived under 2 minutes or stayed under 512 MB): \(wrong.count).")
-    let wrongNames = Dictionary(grouping: wrong, by: { $0["name"] as? String ?? "?" }).mapValues(\.count)
-    if !wrongNames.isEmpty { print("  Wrong calls by program: " + wrongNames.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) \($0.value)" }.joined(separator: ", ")) }
-    print("")
+    // Who was using memory when each episode began, weighted by how much it swapped.
+    var share: [String: Double] = [:], weight = 0.0
+    for e in after {
+        let w = Double(max(1, e["mb"] as? Int ?? 1)), parts = ["agent_work_mb", "sessions_mb", "claude_app_mb", "other_mb"]
+        let total = Double(parts.map { e[$0] as? Int ?? 0 }.reduce(0, +))
+        guard total > 0 else { continue }
+        for k in parts { share[k, default: 0] += w * Double(e[k] as? Int ?? 0) / total }
+        weight += w
+    }
+    if weight > 0 {
+        let pct = { (k: String) in Int((share[k] ?? 0) / weight * 100) }
+        print("  Memory when they began: agent work \(pct("agent_work_mb"))%, Claude sessions \(pct("sessions_mb"))%, the Claude app \(pct("claude_app_mb"))%, everything else \(pct("other_mb"))%.")
+    }
+    let holds = decisions.filter { $0["kind"] as? String == "hold" }, pauses = decisions.filter { $0["kind"] as? String == "pause" }
+    let waited = holds.compactMap { $0["waited_s"] as? Int }
+    print("  Crowd copies held at birth: \(holds.count), waiting \(waited.isEmpty ? 0 : waited.reduce(0, +) / waited.count)s on average, \(waited.max() ?? 0)s at most.")
+    let wrong = pauses.filter { ($0["lived_s"] as? Int ?? 0) < 120 || ($0["peak_mb"] as? Int ?? 0) < 512 }
+    print("  Safety-net pauses mid-run: \(pauses.count), wrong calls among them: \(wrong.count).\n")
 
-    let spoke = hooks.filter { ($0["spoke"] as? Bool) == true }
-    let advised = Set(hooks.filter { (($0["said"] as? [String]) ?? []).contains("advice") }.compactMap { $0["session"] as? String })
-    let usedRun = Set(hooks.filter { ($0["used_run"] as? Bool) == true }.compactMap { $0["session"] as? String })
-    print("Hook: ran on \(hooks.count) commands and spoke on \(spoke.count) (\(hooks.isEmpty ? 0 : spoke.count * 100 / hooks.count)%).")
-    print("  Sessions told about headroom run: \(advised.count). Of those, used it afterwards: \(advised.intersection(usedRun).count).\n")
-
+    let bDay = Double(before.compactMap { $0["mb"] as? Int }.reduce(0, +)) / days(before)
+    let aDay = Double(after.compactMap { $0["mb"] as? Int }.reduce(0, +)) / days(after)
+    let agentShare = weight > 0 ? (share["agent_work_mb"] ?? 0) / weight : 0
     let verdict: String
-    if !wrong.isEmpty { verdict = "Remove pausing: it would have made \(wrong.count) wrong call\(wrong.count == 1 ? "" : "s"). The rule allows none." }
-    else if Double(reacted) / days < 1 { verdict = String(format: "Remove pausing: it reacted to %.1f swap episodes a day. The rule needs at least 1.", Double(reacted) / days) }
-    else { verdict = "Keep pausing and switch it on: no wrong calls, and it handled at least 1 swap episode a day." }
-    print((days < 7 ? "Provisional verdict: " : "Verdict: ") + verdict)
+    if days(after) < 7 { verdict = String(format: "Not final until 7 days of data (%.1f so far).", days(after)) }
+    else if !wrong.isEmpty { verdict = "Remove the safety net: \(wrong.count) wrong mid-run pause\(wrong.count == 1 ? "" : "s"). The rule allows none." }
+    else if agentShare > 0.25 { verdict = String(format: "Not solved: agent work was %.0f%% of memory when swapping began. The goal is under 25%%.", agentShare * 100) }
+    else if !before.isEmpty, aDay > bDay / 4 { verdict = String(format: "Agent work is no longer the cause, but swapping only fell from %.1f to %.1f GB a day: the rest is apps and open sessions.", bDay / 1024, aDay / 1024) }
+    else { verdict = "Solved: agent work isn't what swaps, swapping fell by at least 75%, and no wrong pauses." }
+    print("Verdict: " + verdict)
 
 case "bench-report":
     _ = Report.take()

@@ -1,14 +1,14 @@
 import Darwin
 import Foundation
 
-/// The week-long measurement that decides whether the watcher should ever pause anything.
+/// The measurement that decides whether crowd holding solved swapping on this Mac.
 ///
-/// The rules were fixed before any data was collected, so the data can't be bent afterwards:
-/// - Remove pausing if it would have hit even one task Claude was likely waiting on (a wrong pause),
-///   or if it reacted to fewer than 1 swap episode a day.
-/// - Keep it, and switch it on, only with zero wrong pauses and at least 1 swap episode a day handled.
-/// A "wrong pause" is a process that lived under 2 minutes or never passed 512 MB: a tool or quick
-/// task, not a render or build. A swap episode is a stretch of the Mac writing to swap.
+/// The rules were fixed before the new data came in, so the data can't be bent afterwards. After 7 days:
+/// - Not solved if agent work was over 25% of memory when swapping began (weighted by how much it swapped).
+/// - Remove the safety net if it made even one wrong mid-run pause (a process that lived under 2 minutes or
+///   never passed 512 MB: a tool or quick task, not a render or build).
+/// - Solved if neither, and swap written per day fell by at least 75% from before crowd holding.
+/// Records without "v": 2 come from before crowd holding and are the baseline.
 ///
 /// Everything is local, in ~/Library/Logs/Headroom. No commands or paths are stored for the hook.
 public enum Measure {
@@ -37,43 +37,56 @@ public enum Measure {
     }
 }
 
-/// Notices stretches of swapping and records what was going on at the time.
+/// Notices stretches of swapping and records who was using memory at the time.
 final class EpisodeRecorder {
     private var lastSwapouts: UInt64?
-    private var episode: (start: Date, startSwap: UInt64, lastSwapAt: Date, peakRate: Double, top: [[String: Any]], reacted: Bool)?
+    private var episode: (start: Date, startSwap: UInt64, lastSwapAt: Date, peakRate: Double, who: [String: Any], reacted: Bool)?
     private var lastDecision = Date.distantPast
 
-    /// The watcher would have paused something just now.
+    /// The watcher held or paused something just now.
     func decisionMade(at date: Date) {
         lastDecision = date
         if episode != nil { episode!.reacted = true }
     }
 
-    func tick(_ status: MemoryStatus, agentPids: Set<Int32>, now: Date) {
+    func tick(_ status: MemoryStatus, agentPids: Set<Int32>, held: Int, now: Date) {
         defer { lastSwapouts = status.swapouts }
         guard let last = lastSwapouts else { return }
         let pages = status.swapouts > last ? status.swapouts - last : 0
         let mb = Double(pages) * Double(vm_kernel_page_size) / 1_048_576
         if mb >= 1 { // swapping right now
             if episode == nil {
-                episode = (now, last, now, 0, snapshot(agentPids), now.timeIntervalSince(lastDecision) < 30)
+                var who = Self.whoUses(agentPids); who["held"] = held
+                episode = (now, last, now, 0, who, now.timeIntervalSince(lastDecision) < 30)
             }
             episode!.lastSwapAt = now
             episode!.peakRate = max(episode!.peakRate, mb * 10) // ticks are 0.1 s apart
         } else if let e = episode, now.timeIntervalSince(e.lastSwapAt) > 10 { // quiet for 10 s: it's over
             let written = Double(status.swapouts - e.startSwap) * Double(vm_kernel_page_size) / 1_048_576
-            Measure.append("episodes.jsonl", [
+            Measure.append("episodes.jsonl", e.who.merging([
                 "at": e.start.timeIntervalSince1970, "seconds": e.lastSwapAt.timeIntervalSince(e.start),
-                "mb": Int(written), "peak_mb_per_s": Int(e.peakRate), "top": e.top, "watcher_reacted": e.reacted,
-            ])
+                "mb": Int(written), "peak_mb_per_s": Int(e.peakRate), "watcher_reacted": e.reacted, "v": 2,
+            ]) { $1 })
             episode = nil
         }
     }
 
-    /// The 8 biggest processes, and whether each was an agent job.
-    private func snapshot(_ agentPids: Set<Int32>) -> [[String: Any]] {
-        Proc.snapshot().sorted { $0.footprint > $1.footprint }.prefix(8).map {
+    /// All memory at the start of an episode, split by who it belongs to, plus the 8 biggest processes.
+    /// Totals, not just the biggest, because a crowd of 48 modest copies never shows up in a top 8.
+    static func whoUses(_ agentPids: Set<Int32>) -> [String: Any] {
+        let procs = Proc.snapshot()
+        var mb: [String: UInt64] = ["agent_work_mb": 0, "sessions_mb": 0, "claude_app_mb": 0, "other_mb": 0]
+        for p in procs {
+            let cmd = p.path + " " + (p.args.first ?? "")
+            let kind = agentPids.contains(p.pid) ? "agent_work_mb"
+                : Governor.agentMarkers.contains(where: cmd.contains) || (p.path as NSString).lastPathComponent == "claude" ? "sessions_mb"
+                : p.facts.appName == "Claude" ? "claude_app_mb" : "other_mb"
+            mb[kind]! += p.footprint >> 20
+        }
+        var out: [String: Any] = mb.mapValues { Int($0) }
+        out["top"] = procs.sorted { $0.footprint > $1.footprint }.prefix(8).map {
             ["name": $0.facts.appName ?? $0.name, "mb": Int($0.footprint >> 20), "agent": agentPids.contains($0.pid)]
         }
+        return out
     }
 }

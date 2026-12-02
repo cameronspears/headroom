@@ -19,17 +19,19 @@ final class Model {
     }
     var popoverOpen = false { didSet { if popoverOpen { refresh() } } }
 
-    /// The governor: holds agent jobs back so the Mac never swaps. nil if `headroom govern` already runs one.
-    let governor = Governor()
+    /// The governor: holds crowds back so the Mac never swaps. nil while another copy (an older Headroom
+    /// still quitting during an update, or `headroom govern`) holds it; Headroom keeps trying every 2 seconds.
+    private(set) var governor: Governor?
     var agentJobs: [Governor.Job] = []
     var batches: [Runner.Status] = []
     var reasons: [Int32: String] = [:]
-    /// Off = watch only (decide and log, never pause). Starts off until the log shows good decisions.
+    /// On by default: crowds wait from birth instead of swapping. Off = watch only (decide and log).
+    /// A new key, because the old "enforcing" choice was made about the old rules (pausing big jobs mid-run).
     /// The governor's mode is the one source of truth; this mirrors it for the UI and saves your choice.
-    var enforcing = UserDefaults.standard.bool(forKey: "enforcing") {
+    var enforcing = UserDefaults.standard.object(forKey: "holdCrowds") as? Bool ?? true {
         didSet {
             governor?.mode = enforcing ? .enforce : .watch
-            if savesSettings { UserDefaults.standard.set(enforcing, forKey: "enforcing") }
+            if savesSettings { UserDefaults.standard.set(enforcing, forKey: "holdCrowds") }
         }
     }
     /// Off for screenshots, so a preview never changes the real app's settings.
@@ -54,7 +56,12 @@ final class Model {
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
-        guard let governor else { return }
+        attachGovernor()
+    }
+
+    private func attachGovernor() {
+        guard governor == nil, let governor = Governor() else { return }
+        self.governor = governor
         governor.mode = enforcing ? .enforce : .watch
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.govern() }
@@ -91,6 +98,7 @@ final class Model {
     private var ticks = 0
     private func tick() {
         ticks += 1
+        attachGovernor()
         // Every 2s while you're looking, every 20s in the background.
         if popoverOpen || ticks % 10 == 0 { refresh() }
     }

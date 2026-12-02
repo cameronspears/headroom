@@ -75,8 +75,38 @@ struct Panel: View {
         .padding(Theme.Space.s4)
         .frame(width: 360)
         .background(Theme.surface)
+        .background(PinTop())
         .foregroundStyle(Theme.ink)
     }
+}
+
+/// SwiftUI's menu bar panel keeps its bottom edge still when its content changes height. So a panel that
+/// shrinks while open (a crowd finishes, a row folds) drifts down the screen, away from the menu bar, and
+/// one that grows slides up under it. This keeps the top edge where macOS put it when the panel opened.
+struct PinTop: NSViewRepresentable {
+    final class Pin: NSView {
+        private var top: CGFloat?
+        private var tokens: [Any] = []
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tokens.forEach(NotificationCenter.default.removeObserver); tokens = []
+            guard let w = window else { return }
+            top = w.isVisible ? w.frame.maxY : nil
+            let center = NotificationCenter.default
+            tokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.top = w.frame.maxY }
+            })
+            tokens.append(center.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let top = self?.top else { return }
+                    let pinned = min(top, w.screen?.visibleFrame.maxY ?? top)
+                    if abs(w.frame.maxY - pinned) > 0.5 { w.setFrameTopLeftPoint(NSPoint(x: w.frame.minX, y: pinned)) }
+                }
+            })
+        }
+    }
+    func makeNSView(context: Context) -> Pin { Pin() }
+    func updateNSView(_ view: Pin, context: Context) {}
 }
 
 // MARK: - Memory map: the whole 16 GB at a glance, and the line Headroom keeps free.
@@ -352,8 +382,8 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s5) {
-            setting("Hold back agent jobs",
-                    "When memory runs short, new heavy jobs wait their turn instead of pushing your Mac into swap. Off means Headroom only watches and writes what it would do to ~/Library/Logs/Headroom.log.",
+            setting("Hold back crowds",
+                    "When an agent starts many copies of something at once, extra copies wait until there's memory for them, instead of pushing your Mac into swap. Your own sessions and single jobs are never held. Off means Headroom only watches and writes what it would do to ~/Library/Logs/Headroom.log.",
                     Binding(get: { model.enforcing }, set: { model.enforcing = $0 }))
             setting("Stop leftovers automatically",
                     "When memory gets tight, stop dev processes that have sat idle for 10 minutes after whatever started them closed.",

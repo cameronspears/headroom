@@ -20,6 +20,11 @@ public final class Profiles {
         public var runs: Int
     }
 
+    /// Jobs smaller than this aren't worth remembering: their size never changes a decision, and
+    /// remembering every `git` and `sleep` grew the file to 12,000 kinds and 1.6 MB, rewritten every few seconds.
+    public static let worthLearning: UInt64 = 32 << 20
+    static func keep(_ e: Entry) -> Bool { e.peak >= worthLearning || e.speed != nil }
+
     private var entries: [String: Entry]
     private var changed: Set<String> = []
     private let file = Governor.stateDir.appendingPathComponent("profiles.json")
@@ -89,12 +94,12 @@ public final class Profiles {
     /// Writes only what this process changed, merged into whatever others wrote, under a lock.
     /// Then adopts everyone else's learning too.
     public func saveIfNeeded() {
-        guard !changed.isEmpty, Date().timeIntervalSince(savedAt) > 2 else { return }
+        guard !changed.isEmpty, Date().timeIntervalSince(savedAt) > 10 else { return }
         let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
         guard fd >= 0 else { return }
         flock(fd, LOCK_EX)
         defer { flock(fd, LOCK_UN); close(fd) }
-        var merged = Self.read(file)
+        var merged = Self.read(file).filter { Self.keep($0.value) }
         for key in changed { merged[key] = entries[key] }
         try? JSONEncoder().encode(merged).write(to: file, options: .atomic)
         entries = merged

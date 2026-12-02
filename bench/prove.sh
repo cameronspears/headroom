@@ -12,7 +12,8 @@
 # It refuses to start on a busy Mac, and a watchdog stops everything if 1 GB gets written to swap.
 #
 # Usage: bench/prove.sh            All checks. About 20 minutes, and it works your Mac hard while it runs.
-#        bench/prove.sh 6 8        Only the sections named (1 = memory checks 1-3, 4, 5, 6 = watcher checks 6-7, 8).
+#        bench/prove.sh 6 8        Only the sections named (1 = memory checks 1-3, 4, 5, 6 = crowd checks 6a-6f and 7, 8).
+#                                  Section 6 takes about 2 minutes and is safe on a busy Mac.
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -22,7 +23,8 @@ H=$ROOT/.build/release/headroom
 
 export HEADROOM_STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/headroom-proof.XXXXXX")
 T=$HEADROOM_STATE_DIR
-cp bench/hogjob "$T/proofjob"; cp bench/hogjob "$T/smalljob"; cp bench/cpujob "$T/tunejob"
+cp bench/hogjob "$T/proofjob"; cp bench/hogjob "$T/smalljob"; cp bench/hogjob "$T/tool"; cp bench/cpujob "$T/tunejob"
+mkdir -p "$T/agents"; cp bench/hogjob "$T/agents/claude"   # named like Claude, so Headroom treats it as an agent
 GOVS=()
 cleanup() {
     [ -f "$T/samplers" ] && kill $(cat "$T/samplers") 2>/dev/null
@@ -83,7 +85,8 @@ PY
 echo "Headroom proof. Private state: $T"
 FREE=$(free_mb); ROOM=$((FREE - RESERVE)); KFREE=$(kfree_mb)
 PRESSURE=$("$H" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"]["pressure"])')
-if [ "$PRESSURE" != normal ] || [ "$KFREE" -lt 4096 ]; then
+# Sections 1, 4 and 5 use real free memory. Section 6 uses a pretend limit and tiny jobs, so it runs on a busy Mac too.
+if { want 1 || want 4 || want 5; } && { [ "$PRESSURE" != normal ] || [ "$KFREE" -lt 4096 ]; }; then
     echo "Not running: your Mac is too busy to test safely (macOS says ${KFREE} MB can be freed, pressure ${PRESSURE})."
     echo "Close some apps or sessions and try again. It needs at least 4 GB that macOS can free."
     exit 3
@@ -226,69 +229,107 @@ fi
 
 # ---------------------------------------------------------------------------------------------
 if want 6; then
-echo "6. Watcher safety"
-start_batch() { # $1 = command, $2 = count: starts them all at once under one parent, prints the parent pid
-    ( sleep 1; for i in $(seq "$2"); do $1 > /dev/null 2>&1 & done; wait ) > /dev/null 2>&1 & echo $!
+echo "6. Crowds: many copies started at once"
+# Every check here gives the watcher a pretend memory limit (HEADROOM_TEST_BUDGET_MB) and uses copies a
+# few MB each, so it proves the same decisions a real 48-agent swarm gets without filling real memory.
+# Even if Headroom did nothing at all, a whole crowd stays under 40% of what's truly free.
+start_crowd() { # $1 = name, $2 = count, rest = command. All start at once under one parent; prints its pid.
+    local name=$1 n=$2; shift 2
+    ( sleep 1; for i in $(seq "$n"); do "$@" >> "$T/done-$name" 2>&1 & done; wait ) > /dev/null 2>&1 & echo $!
 }
-govern() { "$H" govern "$@" > "$T/gov-$RANDOM.log" 2>&1 & echo $! >> "$T/samplers"; echo $!; }
-wait_for() { while kill -0 "$1" 2>/dev/null; do sleep 0.5; done; }
-
-# 6a. Watch mode never pauses anything.
-P=$(start_batch "$T/proofjob $GB" 6); G=$(govern --watch --scope $P); mon=$(sample_paused proofjob "$T/p6a")
-wait_for $P; kill $mon $G 2>/dev/null; read maxp _ < "$T/p6a"
-[ "$maxp" -eq 0 ] && pass "6a watch mode: 0 jobs paused" || fail "6a watch mode: $maxp jobs were paused"
-
-# 6b. Small jobs (under 256 MB) are never paused, even with full control on.
-P=$(start_batch "$T/smalljob 0.1" 8); G=$(govern --scope $P); mon=$(sample_paused smalljob "$T/p6b")
-wait_for $P; kill $mon $G 2>/dev/null; read maxp _ < "$T/p6b"
-[ "$maxp" -eq 0 ] && pass "6b small jobs: 0 of 8 paused" || fail "6b small jobs: $maxp paused"
-
-# 6d. A tiny job is never paused, even when its name once belonged to something huge. One program name
-# covers very different work (node runs a 5 MB script one minute and an 865 MB build the next).
-python3 - "$T" <<'PY'
-import json, os, sys
-p = os.path.join(sys.argv[1], "profiles.json")
-d = json.load(open(p)) if os.path.exists(p) else {}
-d["smalljob"] = {"peak": 2 << 30, "runs": 5}
-json.dump(d, open(p, "w"))
+govern() { # $1 = budget MB, $2 = log name, rest = govern options
+    local mb=$1 name=$2; shift 2
+    HEADROOM_TEST_BUDGET_MB=$mb "$H" govern "$@" > "$T/gov-$name.log" 2>&1 & echo $! >> "$T/samplers"; echo $!
+}
+wait_for() { while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; }
+finished() { grep -c "job done" "$T/done-$1" 2>/dev/null || echo 0; }
+# Watches processes whose path contains $1: most stopped at once, longest any stayed stopped (s), and the
+# biggest any was (MB) at the moment it was first seen stopped: near zero means it was held at birth.
+watch_stops() {
+    echo "0 0 0" > "$2"
+    python3 - "$1" "$2" <<'PY' > /dev/null 2>&1 &
+import os, subprocess, sys, time
+pat, out = sys.argv[1], sys.argv[2]
+since, best, longest, at_stop = {}, 0, 0, 0
+while True:
+    n, t = 0, time.time()
+    for line in subprocess.run(["ps", "-axo", "pid=,stat=,rss=,command="], capture_output=True, text=True).stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or pat not in parts[3]: continue
+        if parts[1].startswith("T"):
+            n += 1
+            if parts[0] not in since: since[parts[0]] = t; at_stop = max(at_stop, int(parts[2]) // 1024)
+            longest = max(longest, int(t - since[parts[0]]))
+        else: since.pop(parts[0], None)
+    best = max(best, n)
+    open(out + ".tmp", "w").write(f"{best} {longest} {at_stop}"); os.replace(out + ".tmp", out)
+    time.sleep(0.2)
 PY
-P=$(start_batch "$T/smalljob 0.05" 8); G=$(govern --scope $P); mon=$(sample_paused smalljob "$T/p6d")
-wait_for $P; kill $mon $G 2>/dev/null; read maxp _ < "$T/p6d"
-[ "$maxp" -eq 0 ] && pass "6d misleading history: 0 of 8 tiny jobs paused, although their name had a learned peak of 2 GB" \
-                  || fail "6d misleading history: $maxp tiny jobs paused because their name once used 2 GB"
+    echo $! >> "$T/samplers"; echo $!
+}
+CROWD_MAX=$(( FREE * 4 / 10 )); [ $CROWD_MAX -gt 1200 ] && CROWD_MAX=1200
+if [ $CROWD_MAX -lt 300 ]; then skip "6: under 750 MB truly free, too little to test even tiny crowds safely"; else
+N=24
+EACH=$(( CROWD_MAX / N ))                     # MB per copy if all ran at once
+AG=$(python3 -c "print(round($EACH * 0.6 / 1024, 4))"); TL=$(python3 -c "print(round($EACH * 0.4 / 1024, 4))")
+BUDGET=$(( EACH * 5 ))                        # room for about 4 copies, with the 20% margin Headroom adds
+echo "Crowds of $N, about $EACH MB per copy, so $(( EACH * N )) MB if all ran at once. Pretend limit: $BUDGET MB."
 
-# 6c. Big jobs that don't fit Headroom's plan wait their turn, all finish without swapping, and none waits
-# over 2 minutes. Judged by each job's own pages read back from disk, as in check 1.
-# Big enough to be governed (over 256 MB), and never more in total than the safe ceiling.
-BIGMB=$(( S > 400 ? S : 400 )); BIG=$(python3 -c "print($BIGMB / 1024)")
-COUNT=$(( SAFE / BIGMB )); [ $COUNT -gt 12 ] && COUNT=12
-guard() { wait_for "$1"; }   # the proof-wide watchdog is the safety net
-rm -f "$T/cut" "$T"/w-*.txt
-P=$( ( sleep 1; for i in $(seq $COUNT); do /usr/bin/time -l "$T/proofjob" "$BIG" > /dev/null 2> "$T/w-$i.txt" & done; wait ) > /dev/null 2>&1 & echo $! )
-G=$(govern --scope $P); mon=$(sample_paused proofjob "$T/p6c"); sw=$(swap_mb); t0=$(now)
-guard $P; kill $mon $G 2>/dev/null; read maxp longest < "$T/p6c"
-secs=$(python3 -c "print(max(1, $(now) - $t0))"); rate=$(python3 -c "print(round(($(swap_mb) - $sw) / $secs * 60))")
-finished=$(grep -l 'page faults' "$T"/w-*.txt 2>/dev/null | wc -l | tr -d ' ')
-faults=$(cat "$T"/w-*.txt 2>/dev/null | awk '/page faults/{s+=$1} END{print s+0}')
-limit=$(( BIGMB * 64 * COUNT / 50 ))   # 2% of all the jobs' pages
-detail="$COUNT jobs needing $(( COUNT * BIGMB )) MB, Headroom plans into $PLAN MB. Up to $maxp waited at once; $finished finished in $(python3 -c "print(round($secs))")s; their own pages read back from disk: $faults (2% limit: $limit); whole Mac swap $rate MB/min; longest wait ${longest}s"
-if [ $(( COUNT * BIGMB )) -le $(( PLAN + BIGMB )) ]; then skip "6c big jobs: not a real test, there was room for them all. $detail"
-elif [ "$maxp" -eq 0 ]; then fail "6c big jobs: nothing was held back although they didn't fit. $detail"
-elif [ "$finished" -eq "$COUNT" ] && [ "$faults" -le "$limit" ] && [ "$longest" -le 125 ]; then pass "6c big jobs: $detail"
-else fail "6c big jobs: $detail"; fi
+# 6a. The swarm from the field: 24 agents start at once; each loads for a second, runs a compiler-like tool,
+# then waits a moment. They must all finish, together never exceed the limit, and agents are only ever held
+# at birth, never frozen mid-task.
+t0=$(now); "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL" > /dev/null; ONE=$(python3 -c "print($(now) - $t0)")
+rss=$(sample_rss "$T/" "$T/rss6a")
+P=$(start_crowd 6a $N "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL"); G=$(govern $BUDGET 6a --scope $P)
+mon=$(watch_stops "$T/agents/claude" "$T/s6a"); t0=$(now)
+wait_for $P; secs=$(python3 -c "print(round($(now) - $t0 - 1, 1))"); kill $mon $rss $G 2>/dev/null
+read maxp longest at_stop < "$T/s6a"; peak=$(cat "$T/rss6a"); done_n=$(finished 6a)
+midtask=$(grep -c "Paused claude" "$T/gov-6a.log"); allow=$(( BUDGET + EACH * 13 / 10 ))
+ideal=$(python3 -c "import math; print(round(math.ceil($N / max(1, $BUDGET // ($EACH * 6 // 5))) * $ONE, 1))")
+detail="$done_n/$(( N * 2 )) agent+tool runs finished in ${secs}s (one alone takes $(python3 -c "print(round($ONE, 1))")s; perfect packing would take about ${ideal}s). Combined memory peaked at $peak MB, allowed $allow MB (limit plus one copy). Up to $maxp waited at once; biggest when held: $at_stop MB of $EACH; frozen mid-task: $midtask"
+if [ "$done_n" -eq $(( N * 2 )) ] && [ "$peak" -le "$allow" ] && [ "$maxp" -gt 0 ] && [ "$midtask" -eq 0 ] && [ "$at_stop" -le $(( EACH / 3 + 2 )) ]; then
+    pass "6a swarm: $detail"; else fail "6a swarm: $detail"; sed 's/^/      /' "$T/gov-6a.log" | head -15; fi
 
-# 7. Crash recovery: kill the watcher hard while jobs wait; the next copy lets them go.
-if false; then :; else
-    P=$(start_batch "$T/proofjob $BIG" $COUNT); G=$(govern --scope $P)
-    for _ in $(seq 40); do ps -axo stat=,command= | grep "$T/proofjob" | grep -q '^T' && break; sleep 0.25; done
-    frozen=$(ps -axo stat=,command= | grep "$T/proofjob" | grep -c '^T')
-    kill -9 $G; sleep 0.5
-    G2=$(govern --watch --scope $P); sleep 2
-    still=$(ps -axo stat=,command= | grep "$T/proofjob" | grep -c '^T')
-    guard $P; kill $G2 2>/dev/null
-    if [ "$frozen" -gt 0 ] && [ "$still" -eq 0 ]; then pass "7 crash recovery: $frozen paused jobs; after a hard crash the next copy released all of them"
-    elif [ "$frozen" -eq 0 ]; then skip "7 crash recovery: nothing was paused to begin with (there was room for all $COUNT)"
-    else fail "7 crash recovery: $still of $frozen still paused after restart"; fi
+# 6b. A crowd of shells, each starting the real work (how xargs -P and parallel scripts look). The cost of a
+# copy is its whole tree, so holding the shell holds the work.
+MB6=$(python3 -c "print(round($EACH / 1024, 4))")
+rss=$(sample_rss "$T/proofjob" "$T/rss6b")
+P=$(start_crowd 6b 16 sh -c "$T/proofjob $MB6 1 0.3"); G=$(govern $BUDGET 6b --scope $P)
+wait_for $P; kill $rss $G 2>/dev/null; peak=$(cat "$T/rss6b"); done_n=$(finished 6b); allow=$(( BUDGET + EACH * 13 / 10 ))
+[ "$done_n" -eq 16 ] && [ "$peak" -le "$allow" ] \
+    && pass "6b nested: 16/16 shells finished; their programs peaked at $peak MB together, allowed $allow MB" \
+    || fail "6b nested: $done_n/16 finished; their programs peaked at $peak MB together, allowed $allow MB"
+
+# 6c. A crowd of tiny jobs on a Mac with room barely notices Headroom.
+t0=$(now); P=$(start_crowd 6c-free $N "$T/smalljob" 0.001 0.5); wait_for $P; free_t=$(python3 -c "print(round($(now) - $t0 - 1, 2))")
+P=$(start_crowd 6c $N "$T/smalljob" 0.001 0.5); G=$(govern 2048 6c --scope $P); t0=$(now)
+wait_for $P; gov_t=$(python3 -c "print(round($(now) - $t0 - 1, 2))"); kill $G 2>/dev/null
+held=$(grep -c "Holding" "$T/gov-6c.log")
+python3 -c "import sys; sys.exit(0 if $gov_t <= $free_t + 1.0 else 1)" \
+    && pass "6c tiny crowd: $N copies took ${gov_t}s with Headroom, ${free_t}s without (allowed: 1s more); $held held briefly until the first showed its size" \
+    || fail "6c tiny crowd: $N copies took ${gov_t}s with Headroom, ${free_t}s without; $held held"
+
+# 6d. A lone job is never touched, however far over the limit it is.
+P=$(start_crowd 6d 1 "$T/proofjob" "$MB6" 2); G=$(govern 1 6d --scope $P); mon=$(watch_stops "$T/proofjob" "$T/s6d")
+wait_for $P; kill $mon $G 2>/dev/null; read maxp _ _ < "$T/s6d"
+[ "$maxp" -eq 0 ] && pass "6d lone job: not paused, although it used $EACH MB against a 1 MB limit" || fail "6d lone job: paused"
+
+# 6e. Watch mode holds nothing, even a crowd far over the limit.
+P=$(start_crowd 6e 12 "$T/smalljob" "$MB6" 1); G=$(govern 1 6e --watch --scope $P); mon=$(watch_stops "$T/smalljob" "$T/s6e")
+wait_for $P; kill $mon $G 2>/dev/null; read maxp _ _ < "$T/s6e"; would=$(grep -c "Would hold" "$T/gov-6e.log")
+[ "$maxp" -eq 0 ] && [ "$would" -gt 0 ] && pass "6e watch mode: 0 held; the log shows $would it would have held" \
+    || fail "6e watch mode: $maxp held, $would logged"
+
+# 7. Crash recovery: kill the watcher hard while copies wait; the next copy lets them go.
+P=$(start_crowd 7 12 "$T/smalljob" "$MB6" 3); G=$(govern 1 7 --scope $P)
+for _ in $(seq 40); do ps -axo stat=,command= | grep "$T/smalljob" | grep -q '^T' && break; sleep 0.25; done
+frozen=$(ps -axo stat=,command= | grep "$T/smalljob" | grep -c '^T')
+kill -9 $G; sleep 0.5
+G2=$(govern 4096 7b --watch --scope $P); sleep 2
+still=$(ps -axo stat=,command= | grep "$T/smalljob" | grep -c '^T')
+wait_for $P; kill $G2 2>/dev/null
+if [ "$frozen" -gt 0 ] && [ "$still" -eq 0 ]; then pass "7 crash recovery: $frozen copies waiting; after a hard crash the next copy released all of them"
+else fail "7 crash recovery: $frozen were waiting, $still still stopped after restart"; fi
 fi
 echo
 fi
@@ -307,8 +348,8 @@ json.dump(d, open(p, "w"))
 PY
 plain=$(hook "ls -la"); par=$(hook "for f in a b c; do ./render \$f & done; wait"); viarun=$(hook "printf 'a\nb\n' | headroom run")
 generic=$(hook "node build.js"); specific=$(hook "./bigrender scene.blend")
-if [ -z "$plain" ] && [[ "$par" == *"run"* ]] && [ -z "$viarun" ] && [ -z "$generic" ] && [[ "$specific" == *"3.0 GB"* ]]; then
-    pass "8 hook: silent on ordinary commands, on headroom run, and on 'node' despite node once using 900 MB; suggests headroom run for a parallel launch; warns about a program known to need 3 GB"
+if [ -z "$plain" ] && [ -z "$par" ] && [ -z "$viarun" ] && [ -z "$generic" ] && [[ "$specific" == *"3.0 GB"* ]]; then
+    pass "8 hook: silent on ordinary commands, parallel launches (the watcher handles those), headroom run, and 'node' despite node once using 900 MB; warns about a program known to need 3 GB"
 else fail "8 hook: plain='${plain:0:50}' parallel='${par:0:50}' via-run='${viarun:0:50}' generic='${generic:0:50}' specific='${specific:0:50}'"; fi
 echo
 fi

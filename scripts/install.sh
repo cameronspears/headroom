@@ -8,5 +8,5 @@ OLD=/Applications/Headroom.app/Contents/MacOS/Headroom
 rm -rf /Applications/Headroom.app && ditto dist/Headroom.app /Applications/Headroom.app
 /Applications/Headroom.app/Contents/MacOS/Headroom --install
 echo
-echo "Headroom is installed and running in watch mode. To connect it to Claude Code:"
+echo "Headroom is installed and running. It holds back crowds of agent jobs; turn that off in Settings to only watch. To connect it to Claude Code:"
 echo "  /Applications/Headroom.app/Contents/Resources/bin/headroom hook install"
