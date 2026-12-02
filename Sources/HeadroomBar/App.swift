@@ -69,6 +69,7 @@ struct Panel: View {
             if !r.leftovers.isEmpty { LeftoversCard(model: model) }
             if !model.batches.isEmpty { Batches(batches: model.batches) }
             AgentJobs(model: model)
+            Chats(sessions: Array(r.sessions.prefix(5)))
             TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
             Footer()
         }
@@ -301,6 +302,23 @@ struct AgentJobs: View {
     }
 }
 
+/// Which Claude chat is holding memory, by the name you see in the sidebar. Each total counts the
+/// session and everything it started: builds, dev servers, test browsers, renders.
+struct Chats: View {
+    let sessions: [SessionUse]
+
+    var body: some View {
+        if !sessions.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                SectionTitle(title: "Claude chats")
+                ForEach(sessions) { s in
+                    Row(title: s.name, detail: s.processes > 1 ? "\(s.processes) processes" : nil, value: formatBytes(s.bytes))
+                }
+            }
+        }
+    }
+}
+
 /// Projects and apps in one list: both answer "what's using my memory?".
 struct TopUsers: View {
     let model: Model
@@ -337,7 +355,7 @@ struct TopUsers: View {
             if isOpen {
                 ForEach(g.members.filter { $0.proc.footprint > 5 << 20 }.prefix(5)) { m in
                     HStack(spacing: Theme.Space.s2) {
-                        Row(title: m.label, detail: nil, value: formatBytes(m.proc.footprint), small: true)
+                        Row(title: m.label, detail: m.session, value: formatBytes(m.proc.footprint), small: true)
                         if m.label != "Claude Code session" && m.label != "Shell" {
                             Button("Stop") { model.stopProcs([m.proc]) }.buttonStyle(QuietButton())
                         }

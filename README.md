@@ -15,7 +15,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 
 ## What it does
 
-- **Shows what's really using memory.** One number for how much is truly free, and a map of your whole 16 GB: apps, agent jobs, squeezed and free. Memory is grouped by project and app, not as 40 rows called `node`.
+- **Shows what's really using memory.** One number for how much is truly free, and a map of your whole 16 GB: apps, agent jobs, squeezed and free. Memory is grouped by project and app, not as 40 rows called `node`. Each Claude chat is listed by the name you gave it, with everything it started counted in, so you can see which chat to close.
 - **Runs batches the smart way.** `headroom run` takes a list of commands and starts each one only when there's room. Nothing has to be paused, so nothing swaps.
 - **Finds the fastest batch size.** It records how long jobs take at each batch size and picks the fastest. Running 8 renders at once is often slower than 2 or 3, even with memory to spare, because they fight over the chip.
 - **Learns each kind of job.** After one run it knows Blender needs about 3 GB, so next time it lets in exactly as many as fit, before anything overshoots.

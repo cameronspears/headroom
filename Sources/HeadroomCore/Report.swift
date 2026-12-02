@@ -5,7 +5,17 @@ import Foundation
 public struct Member: Codable, Identifiable {
     public let proc: Proc
     public let label: String
+    /// The Claude chat that started it, directly or through its children.
+    public var session: String? = nil
     public var id: Int32 { proc.pid }
+}
+
+/// Everything one Claude chat is holding: the session itself plus every process it started.
+public struct SessionUse: Codable, Identifiable {
+    public let name: String
+    public let bytes: UInt64
+    public let processes: Int
+    public let id: Int32 // the session's process, so two chats with the same name stay apart
 }
 
 /// Memory rolled up the way a person thinks about it: by project or by app.
@@ -34,6 +44,8 @@ public struct Report: Codable {
     public let status: MemoryStatus
     public let groups: [Group]
     public let leftovers: [Leftover]
+    /// Claude chats by memory held, biggest first.
+    public let sessions: [SessionUse]
 
     public static func take() -> Report {
         let procs = Proc.snapshot()
@@ -59,9 +71,21 @@ public struct Report: Codable {
             return result
         }
 
+        let names = Classify.sessionNames(byPid)
+        var sessionCache: [Int32: Int32?] = [:]
+        func session(_ p: Proc) -> Int32? { // the pid of the chat that started it
+            if let hit = sessionCache[p.pid] { return hit }
+            let result = names[p.pid] != nil ? p.pid : p.ppid > 1 ? byPid[p.ppid].flatMap(session) : nil
+            sessionCache[p.pid] = result
+            return result
+        }
+
         var buckets: [String: (Group.Kind, String, String?, [Member])] = [:]
+        var perSession: [Int32: (UInt64, Int)] = [:]
         for p in procs {
-            let member = Member(proc: p, label: Classify.label(p))
+            let chat = session(p)
+            let member = Member(proc: p, label: Classify.label(p), session: chat.flatMap { names[$0] })
+            if let c = chat { perSession[c, default: (0, 0)].0 += p.footprint; perSession[c]!.1 += 1 }
             let key: String, kind: Group.Kind, title: String, path: String?
             if let root = project(p) {
                 (key, kind, title, path) = ("p:" + root, .project, Classify.projectName(root), root)
@@ -77,6 +101,9 @@ public struct Report: Codable {
         }
         .filter { $0.bytes > 0 }
         .sorted { $0.bytes > $1.bytes }
+
+        sessions = perSession.map { SessionUse(name: names[$0.key]!, bytes: $0.value.0, processes: $0.value.1, id: $0.key) }
+            .sorted { $0.bytes > $1.bytes }
 
         func subtree(_ p: Proc) -> [Proc] { [p] + (children[p.pid] ?? []).flatMap(subtree) }
 

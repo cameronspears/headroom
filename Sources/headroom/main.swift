@@ -169,6 +169,18 @@ case "report":
         let pct = { (k: String) in Int((share[k] ?? 0) / weight * 100) }
         print("  Memory when they began: agent work \(pct("agent_work_mb"))%, Claude sessions \(pct("sessions_mb"))%, the Claude app \(pct("claude_app_mb"))%, everything else \(pct("other_mb"))%.")
     }
+    // Which chats keep turning up when swapping starts: worth closing first.
+    var chatTimes: [String: Int] = [:], chatMB: [String: Int] = [:]
+    for e in after { for c in e["chats"] as? [[String: Any]] ?? [] {
+        guard let n = c["name"] as? String else { continue }
+        chatTimes[n, default: 0] += 1; chatMB[n] = max(chatMB[n] ?? 0, c["mb"] as? Int ?? 0)
+    } }
+    if !chatTimes.isEmpty {
+        print("  Heaviest Claude chats when swapping began:")
+        for (n, t) in chatTimes.sorted(by: { ($0.value, chatMB[$0.key]!) > ($1.value, chatMB[$1.key]!) }).prefix(5) {
+            print("    \(n): \(t) of \(after.count) times, up to \(formatBytes(UInt64(chatMB[n]!) << 20))")
+        }
+    }
     let holds = decisions.filter { $0["kind"] as? String == "hold" }, pauses = decisions.filter { $0["kind"] as? String == "pause" }
     let waited = holds.compactMap { $0["waited_s"] as? Int }
     print("  Crowd copies held at birth: \(holds.count), waiting \(waited.isEmpty ? 0 : waited.reduce(0, +) / waited.count)s on average, \(waited.max() ?? 0)s at most.")

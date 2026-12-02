@@ -56,6 +56,24 @@ enum Classify {
         return result
     }
 
+    /// The name you gave each Claude session, by its process id. Claude writes one small file per open
+    /// session to ~/.claude/sessions. A file whose process has gone, or whose pid now belongs to a newer
+    /// process, is ignored.
+    static func sessionNames(_ byPid: [Int32: Proc]) -> [Int32: String] {
+        let dir = home + "/.claude/sessions"
+        var out: [Int32: String] = [:]
+        for file in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where file.hasSuffix(".json") {
+            guard let data = FileManager.default.contents(atPath: dir + "/" + file),
+                  let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let pid = (d["pid"] as? NSNumber)?.int32Value, let p = byPid[pid],
+                  let ms = d["startedAt"] as? Double, abs(p.started.timeIntervalSince1970 - ms / 1000) < 120
+            else { continue }
+            let folder = (d["cwd"] as? String).flatMap(projectRoot).map(projectName)
+            out[pid] = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled chat" + (folder.map { " in " + $0 } ?? "")
+        }
+        return out
+    }
+
     static func projectName(_ root: String) -> String {
         root.contains("scratch-workspaces") ? "Claude scratch folder" : (root as NSString).lastPathComponent
     }

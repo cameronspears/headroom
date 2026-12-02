@@ -87,6 +87,8 @@ final class EpisodeRecorder {
         out["top"] = procs.sorted { $0.footprint > $1.footprint }.prefix(8).map {
             ["name": $0.facts.appName ?? $0.name, "mb": Int($0.footprint >> 20), "agent": agentPids.contains($0.pid)]
         }
+        // The 3 heaviest Claude chats by name, so the report can say which ones to close. Stays on this Mac.
+        out["chats"] = Report(status: .read(), procs: procs).sessions.prefix(3).map { ["name": $0.name, "mb": Int($0.bytes >> 20)] }
         return out
     }
 }
