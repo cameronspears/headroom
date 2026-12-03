@@ -45,6 +45,10 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
 
 extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
 
+/// Where this program really is. The first argument can't be trusted: typed as plain `headroom` it is just
+/// the name, which once pointed the hourly disk job at a file that didn't exist.
+let myPath = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+
 func printJSON<T: Encodable>(_ v: T) {
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
     print(String(decoding: try! enc.encode(v), as: UTF8.self))
@@ -123,7 +127,7 @@ case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""
     let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
     let url = home.appendingPathComponent(".claude/settings.json")
     var settings = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
-    let me = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    let me = myPath
     var hooks = settings["hooks"] as? [String: Any] ?? [:]
     var pre = (hooks["PreToolUse"] as? [[String: Any]] ?? []).filter { entry in
         !((entry["hooks"] as? [[String: Any]]) ?? []).contains { ($0["command"] as? String)?.hasSuffix("headroom hook") == true }
@@ -165,7 +169,7 @@ case "hook":
 
 case "disk":
     // Disk space: store identical files once, start new worktrees shared, trim package caches. Never deletes your files.
-    let me = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    let me = myPath
     func say(_ t: String) { print(t); fflush(stdout) }
     switch args.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "status" {
     case "status":
