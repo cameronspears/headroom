@@ -22,6 +22,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 - **Learns each kind of job.** After one run it knows Blender needs about 3 GB, so next time it lets in exactly as many as fit, before anything overshoots.
 - **Holds back crowds.** What fills a 16 GB Mac is rarely one huge job. It's a crowd: an agent starts 48 copies of Claude, 8 Blenders or a pool of test workers at once, each modest, together far more than fits. Headroom spots copies started together and lets each extra one start only when there's memory for it. The rest wait from birth, before they've taken anything.
 - **Tells the agent.** A Claude Code hook warns Claude when memory is tight, or before it launches a program known to be heavy: "Blender peaks at about 3 GB per process. About 2 can run at once right now."
+- **Keeps the disk from filling up.** Every agent works in its own copy of your repo, and those copies are mostly the same bytes. `headroom disk` stores identical files once, gives new worktrees a shared `node_modules`, and trims package caches. It never deletes your files. See [Disk](#disk).
 - **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight.
 
 ## Status
@@ -115,9 +116,38 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
 | `headroom report` | Whether crowd holding solved swapping: swap episodes before and after, who was using memory when each began, how long held copies waited, and the verdict |
 | `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |
+| `headroom disk` | Free disk space, what sharing saves, and the biggest repos. `share`, `adopt` and `trim` run one part now; `install` runs them on their own. See [Disk](#disk) |
 | `headroom govern` | Run the governor in a terminal instead of the app (`--watch` to only log, `--scope <pid>` for one process tree) |
 | `headroom hook install` | Connect to Claude Code (`uninstall` to remove) |
 | `--json` | Machine-readable output |
+
+## Disk
+
+Memory isn't the only thing a crowd of agents uses up. Each agent session gets its own worktree, a full copy of the repo, and often its own `node_modules` and build folders. On one Mac, 145 worktrees held about 109 GB, nearly all of it identical to the main checkout.
+
+`headroom disk` fixes that without deleting anything:
+
+- **Identical files are stored once.** It finds files that match byte for byte and swaps each copy for an APFS clone. Every file keeps its own path, dates, permissions and attributes. If one is edited later, macOS gives it its own copy again, and the others don't change.
+- **New worktrees start shared.** When a worktree appears with no `node_modules`, it gets a clone of the main checkout's (or another worktree's), but only if their lockfiles match exactly. That takes about 0 bytes and a few seconds, where an install takes a gigabyte and minutes.
+- **Package caches are trimmed weekly** with each tool's own command: `pnpm store prune`, `uv cache prune`, `npm cache verify`, `brew cleanup`. Only if less than 10% of the disk is free does it empty whole caches (npm, bun, pip, Go's build cache).
+- **Agents are told when the disk is nearly full** (under 10 GB or 5% free), through the same Claude Code hook, at most once every 30 minutes.
+
+```sh
+headroom disk install            # every hour, and the moment a new worktree appears
+headroom disk watch ~/code       # add a folder of repos (default: ~/Projects)
+headroom disk                    # free space, what sharing saves, the biggest repos
+headroom disk share --dry-run    # count what could be shared; changes nothing
+```
+
+It runs as its own short job at the lowest priority, apart from the memory watcher, and does nothing when there's nothing new. A second run skips files that already share storage without reading them.
+
+What it will never do:
+
+- **Delete a worktree, a branch or a file of yours.** Finished worktrees are removed in the Claude app, under Settings > System > Storage.
+- **Replace a file without comparing every byte first,** or one that changed while it worked.
+- **Touch `.git`,** files changed in the last 24 hours, hard links, files under 64 KB, or anything outside the folders it watches.
+
+`bench/prove-disk.sh` checks each of these on throwaway files.
 
 ## How it decides
 

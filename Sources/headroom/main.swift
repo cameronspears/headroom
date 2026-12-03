@@ -43,6 +43,8 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     return "Headroom: " + lines.joined(separator: " ")
 }
 
+extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
+
 func printJSON<T: Encodable>(_ v: T) {
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
     print(String(decoding: try! enc.encode(v), as: UTF8.self))
@@ -60,6 +62,7 @@ case "status":
         let total = report.leftovers.reduce(0) { $0 + $1.bytes }
         print("\n\(report.leftovers.count) leftovers holding \(formatBytes(total)). Run `headroom clean` to stop them.")
     }
+    print("\n\(Disk.summaryLine())  ·  `headroom disk` for more")
 
 case "leftovers":
     if json { printJSON(report.leftovers); break }
@@ -145,7 +148,7 @@ case "hook":
     // Claude Code PreToolUse hook: tell the agent about memory before it launches heavy work.
     let input = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any]
     let command = ((input?["tool_input"] as? [String: Any])?["command"] as? String) ?? ""
-    let note = hookNote(command: command, status: s)
+    let note = [hookNote(command: command, status: s), Disk.hookNote().map { "Headroom: " + $0 }].compactMap { $0 }.joined(separator: " ").nilIfEmpty
     if let note {
         let out = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "additionalContext": note]]
         print(String(decoding: try! JSONSerialization.data(withJSONObject: out), as: UTF8.self))
@@ -154,10 +157,55 @@ case "hook":
     var said: [String] = []
     if note?.contains("Memory is tight") == true { said.append("tight") }
     if note?.contains("peaks at") == true { said.append("heavy") }
+    if note?.contains("Disk is nearly full") == true { said.append("disk") }
     // Sessions working on Headroom itself are marked, so building Headroom doesn't skew its own numbers.
     let dev = ((input?["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" }) ?? false
     Measure.append("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
                                   "said": said, "used_run": command.contains("headroom run"), "dev": dev])
+
+case "disk":
+    // Disk space: store identical files once, start new worktrees shared, trim package caches. Never deletes your files.
+    let me = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    func say(_ t: String) { print(t); fflush(stdout) }
+    switch args.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "status" {
+    case "status":
+        if json { printJSON(Disk.state()) } else { print(Disk.statusText()) }
+    case "share":
+        let dry = args.contains("--dry-run")
+        guard let r = Disk.share(apply: !dry, progress: say) else { print("Another disk job is running. Try again in a few minutes."); exit(1) }
+        print(dry ? "Dry run, nothing changed: \(r.candidates.formatted()) files could be stored once, freeing up to \(formatBytes(r.couldShare)). Already saving about \(formatBytes(r.state.sharedBytes))."
+                  : "Stored \(r.newlyShared.formatted()) identical files once, freeing about \(formatBytes(r.freed))\(r.skipped > 0 ? " (\(r.skipped) left alone: they changed or couldn't be read)" : ""). Sharing now saves about \(formatBytes(r.state.sharedBytes)). \(formatBytes(Disk.space().free)) free.")
+    case "adopt":
+        let n = Disk.adopt().adopted
+        print(n == 0 ? "No new worktree needed node_modules." : "\(n) worktree\(n == 1 ? "" : "s") now share\(n == 1 ? "s" : "") node_modules with a matching checkout.")
+    case "trim":
+        print("Trimmed package caches, freeing about \(formatBytes(Disk.trim(progress: say))).")
+    case "keep":
+        Disk.keep()
+    case "block":
+        // For the proof: where a file's first block lives. Two files with the same number share storage.
+        print(args.count > 2 ? Disk.firstBlock(args[2]) ?? -1 : -1)
+    case "watch":
+        // Add folders to look after: each a repo, or a folder of repos.
+        var cfg = Disk.config()
+        for p in args.dropFirst(2) where !p.hasPrefix("-") {
+            let full = URL(fileURLWithPath: (p as NSString).expandingTildeInPath).standardizedFileURL.path
+            guard FileManager.default.fileExists(atPath: full) else { print("No such folder: \(full)"); exit(2) }
+            if !cfg.roots.contains(full) { cfg.roots.append(full) }
+        }
+        Disk.save(cfg)
+        if Disk.isInstalled { try Disk.install(executable: me) }
+        print("Watching: " + cfg.roots.joined(separator: ", "))
+    case "install":
+        if !FileManager.default.fileExists(atPath: Governor.stateDir.appendingPathComponent("disk.json").path) { Disk.save(Disk.config()) }
+        try Disk.install(executable: me)
+        print("Disk care is on: every hour, and whenever a new worktree appears. Watching: " + Disk.config().roots.joined(separator: ", "))
+    case "uninstall":
+        Disk.uninstall()
+        print("Disk care is off. Files already stored once stay that way; nothing else changes.")
+    default:
+        print("usage: headroom disk [status|share [--dry-run]|adopt|trim|watch <folder>...|install|uninstall] [--json]")
+    }
 
 case "report":
     // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
@@ -289,5 +337,5 @@ case "check":
     exit(ok ? 0 : 1)
 
 default:
-    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|report|hook [install|uninstall]] [--json]")
+    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|report|disk|hook [install|uninstall]] [--json]")
 }
