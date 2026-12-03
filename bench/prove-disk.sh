@@ -49,11 +49,19 @@ ok "editing a shared file changes only that file" '[ "$(sum "$R/big.bin")" = "$w
 # New worktrees start with shared node_modules, only when the lockfile matches exactly.
 dd if=/dev/urandom of="$R/node_modules/pkg/lib.bin" bs=1m count=2 2>/dev/null
 echo '{}' > "$R/package.json"; echo 'lock v1' > "$R/package-lock.json"
-for w in one two; do cp "$R/package.json" "$W/$w/"; done
+rm -rf "$R/.git"; git init -q "$R"; echo node_modules > "$R/.gitignore"; mkdir -p "$W/three"; echo 'lock v1' > "$W/three/package-lock.json"
+for w in one two three; do cp "$R/package.json" "$W/$w/"; git init -q "$W/$w"; done
+for w in one two; do echo node_modules > "$W/$w/.gitignore"; done
 cp "$R/package-lock.json" "$W/one/"; echo 'lock v2' > "$W/two/package-lock.json"
 "$H" disk adopt >/dev/null
 ok "a new worktree gets node_modules that shares storage" '[ "$(block "$W/one/node_modules/pkg/lib.bin")" = "$(block "$R/node_modules/pkg/lib.bin")" ]'
 ok "a worktree with a different lockfile gets nothing" '[ ! -e "$W/two/node_modules" ]'
+ok "a worktree where git doesn't ignore node_modules gets nothing" '[ ! -e "$W/three/node_modules" ]'
+hook() { echo '{"tool_input":{"command":"ls"}}' | HEADROOM_TEST_DISK_FREE_MB=$1 "$H" hook; }
+ok "agents are warned when the disk is nearly full" 'hook 2000 | grep -q "Disk is nearly full"'
+ok "the warning isn't repeated within 30 minutes" '! hook 2000 | grep -q "Disk is nearly full"'
+rm -f "$T/state/disk-warned"
+ok "no warning when there is room" '! hook 200000 | grep -q "Disk is nearly full"'
 ok "status reads back" '"$H" disk | grep -q "Sharing saves about"'
 [ $fails = 0 ] && echo "All disk checks passed." || echo "$fails disk checks failed."
 exit $fails

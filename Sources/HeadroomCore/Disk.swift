@@ -76,7 +76,10 @@ public enum Disk {
     public static func space() -> (free: UInt64, total: UInt64) {
         var s = statfs()
         guard statfs(NSHomeDirectory(), &s) == 0 else { return (0, 0) }
-        return (UInt64(s.f_bavail) * UInt64(s.f_bsize), UInt64(s.f_blocks) * UInt64(s.f_bsize))
+        let total = UInt64(s.f_blocks) * UInt64(s.f_bsize)
+        // Tests only: pretend this much is free, to prove the nearly-full warning without filling a disk.
+        if !Governor.isRealApp, let mb = ProcessInfo.processInfo.environment["HEADROOM_TEST_DISK_FREE_MB"].flatMap({ UInt64($0) }) { return (mb << 20, total) }
+        return (UInt64(s.f_bavail) * UInt64(s.f_bsize), total)
     }
 
     /// Only one disk job at a time. Returns nil if another is running.
@@ -350,6 +353,16 @@ public enum Disk {
         return out.sorted()
     }
 
+    static func ignores(_ tree: String, _ name: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = ["-C", tree, "check-ignore", "-q", name]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
     static func isDir(_ p: String) -> Bool { var st = stat(); return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR }
 
     static func lockfile(in dir: String) -> (name: String, data: Data)? {
@@ -373,7 +386,7 @@ public enum Disk {
                 let donor = ([repo] + trees.filter { $0 != tree }).first { d in
                     isDir(d + "/node_modules") && lockfile(in: d).map { $0.name == want.name && $0.data == want.data } == true
                 }
-                guard let donor else { continue }
+                guard let donor, ignores(tree, "node_modules") else { continue }   // never add files git would show as new
                 // Clone under a private name first, so a half-made folder is never seen as node_modules.
                 let tmp = "\(tree)/\(tempPrefix)modules-\(getpid())"
                 guard clonefile(donor + "/node_modules", tmp, 0) == 0 else { continue }
