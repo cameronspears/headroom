@@ -25,22 +25,41 @@ public final class Profiles {
     public static let worthLearning: UInt64 = 32 << 20
     static func keep(_ e: Entry) -> Bool { e.peak >= worthLearning || e.speed != nil }
 
-    private var entries: [String: Entry]
+    private var entries: [String: Entry] {
+        didSet { byLowercase = Self.index(entries) }
+    }
+    /// Names match whatever the capitals: a batch typed as `blender` must find what the watcher learned as `Blender`.
+    /// It missed, ran 5 Blender bakes at once as an unknown job, and the Mac wrote 20.8 GB to swap in 3 minutes.
+    private var byLowercase: [String: String] = [:]
+    private static func index(_ e: [String: Entry]) -> [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in e { let l = k.lowercased(); if out[l].map({ e[$0]!.peak < v.peak }) ?? true { out[l] = k } }
+        return out
+    }
+    private func entry(_ signature: String) -> Entry? {
+        entries[signature] ?? byLowercase[signature.lowercased()].flatMap { entries[$0] }
+    }
     private var changed: Set<String> = []
     private let file = Governor.stateDir.appendingPathComponent("profiles.json")
     private let lockFile = Governor.stateDir.appendingPathComponent("profiles.lock")
 
-    public init() { entries = Self.read(file) }
+    public init() {
+        entries = Self.read(file)
+        byLowercase = Self.index(entries)
+    }
 
     private static func read(_ url: URL) -> [String: Entry] {
         var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
+        // Core counts above what this Mac has came from a counting bug (up to 72 billion). Forget them.
+        let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+        for (k, e) in all where (e.cores ?? 0) > cores { all[k]?.cores = nil }
         return all
     }
 
-    public func peak(_ signature: String) -> UInt64? { entries[signature]?.peak }
-    public func cores(_ signature: String) -> Double? { entries[signature]?.cores }
-    public func seconds(_ signature: String) -> Double? { entries[signature]?.seconds }
+    public func peak(_ signature: String) -> UInt64? { entry(signature)?.peak }
+    public func cores(_ signature: String) -> Double? { entry(signature)?.cores }
+    public func seconds(_ signature: String) -> Double? { entry(signature)?.seconds }
 
     public func speeds(_ signature: String) -> [Int: Speed] {
         Dictionary(uniqueKeysWithValues: (entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })

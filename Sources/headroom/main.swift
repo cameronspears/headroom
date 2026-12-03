@@ -19,9 +19,10 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     let words = Set(command.split(whereSeparator: { " /;&|()\"'\n".contains($0) }).map { $0.lowercased() })
     // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
     // nothing about this command. Only specific programs or scripts get a size note.
-    let heavy = Profiles().all.filter { p in
+    // One note per program however it's capitalised (the watcher learns `Blender`, a batch learns `blender`): the biggest.
+    let heavy = Dictionary(grouping: Profiles().all.filter { p in
         p.peak >= 500 << 20 && !Governor.isGenericName(p.signature) && words.contains(p.signature.split(separator: " ").last.map { String($0).lowercased() } ?? "")
-    }
+    }, by: { $0.signature.lowercased() }).values.compactMap { $0.max { $0.peak < $1.peak } }.sorted { $0.peak > $1.peak }
     var lines: [String] = []
     // Only when macOS itself says memory is under pressure; a busy Mac is often low on truly free
     // memory, and a note on every command would teach agents to ignore it.

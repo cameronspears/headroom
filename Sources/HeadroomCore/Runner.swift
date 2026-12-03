@@ -39,8 +39,8 @@ public final class Runner {
     private var exploring: [String: (k: Int, finishedAt: Int)] = [:]
     private var explored: Set<String> = []
     private var lastSwapouts: UInt64?
-    /// How much macOS had squeezed out of apps when this wave of jobs began.
-    private var squeezedAtStart: UInt64?
+    /// How much macOS had squeezed out of apps, sampled once a second over the last minute.
+    private var squeezeLog: [(at: Date, bytes: UInt64)] = []
     private var brakeUntil = Date.distantPast
     private let started = Date()
     private let cores = ProcessInfo.processInfo.activeProcessorCount
@@ -111,9 +111,13 @@ public final class Runner {
         guard now > brakeUntil else { return }
 
         // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
-        // the cost onto them. Count it against the room. The baseline resets whenever nothing is running.
-        if running.isEmpty || squeezedAtStart == nil { squeezedAtStart = status.squeezedBytes }
-        let squeezedSince = status.squeezedBytes > (squeezedAtStart ?? 0) ? status.squeezedBytes - (squeezedAtStart ?? 0) : 0
+        // the cost onto them. Count what was squeezed since this wave began or a minute ago, whichever is later
+        // (the watcher's rule: counted for hours, it adds up to more than all the free memory).
+        if running.isEmpty { squeezeLog = [] }
+        if squeezeLog.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { squeezeLog.append((now, status.squeezedBytes)) }
+        squeezeLog.removeAll { now.timeIntervalSince($0.at) > 60 }
+        let base = squeezeLog.first?.bytes ?? status.squeezedBytes
+        let squeezedSince = status.squeezedBytes > base ? status.squeezedBytes - base : 0
         guard !pending.isEmpty else { return }
         // One batch decides at a time, and publishes what it took before letting the next decide.
         // Without this, two batches starting together both see the same free memory and both take it.
@@ -129,8 +133,9 @@ public final class Runner {
             if let cap = maxParallel, running.count >= cap { break }
             let need: Int64
             if let p = profiles.peak(sig) { need = Int64(p) }
-            else if let settled = same.filter({ settled($0, now) }).map(\.peak).max() { need = Int64(settled) * 6 / 5 }
-            else if !same.isEmpty { break } // unknown kind: let the first copy show how big it gets
+            // Unknown kind: the first copy runs to the end before any other starts. Its size while running proves
+            // nothing: a Blender bake loads at 200 MB, sits still, then grows to 5 GB once it renders.
+            else if !same.isEmpty { break }
             else { need = 0 }
             if !running.isEmpty && need > room { break } // a lone job always runs, so the batch always moves
             guard launch(idx) else { pending.removeFirst(); failed += 1; continue }
@@ -144,7 +149,10 @@ public final class Runner {
     func target(_ sig: String, same: [Job], explore: Bool = true) -> Int {
         if let e = exploring[sig] { return e.k }
         let speeds = profiles.speeds(sig)
-        guard let best = speeds.max(by: { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds })?.key else {
+        // A timing at 1 at a time says nothing about running side by side, so it alone doesn't make 1 the best.
+        // (Learning a job one copy at a time first had locked every later batch to 1 or 2 at a time.)
+        guard speeds.keys.contains(where: { $0 > 1 }),
+              let best = speeds.max(by: { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds })?.key else {
             let c = profiles.cores(sig) ?? same.map(\.maxCores).max().flatMap { $0 > 0.3 ? $0 : nil }
             guard let c else { return Int.max } // nothing known yet: memory decides
             return max(1, Int((Double(cores) / max(c, 0.5)).rounded()))
@@ -240,8 +248,12 @@ public final class Runner {
             let dt = now.timeIntervalSince(job.sampledAt)
             if dt > 0 && job.samples > 0 {
                 job.growthPerSec = 0.5 * job.growthPerSec + 0.5 * (Double(footprint) - Double(job.footprint)) / dt
-                job.cpuCores = Double(cpu &- job.cpuNanos) / 1e9 / dt
-                job.maxCores = max(job.maxCores, job.cpuCores)
+                // The tree's CPU total drops when a process in it ends (a shell's `sleep`, say). Subtracting then
+                // wrapped around and taught "72 billion cores", which ran every later batch 1 at a time.
+                if cpu >= job.cpuNanos {
+                    job.cpuCores = Double(cpu - job.cpuNanos) / 1e9 / dt
+                    job.maxCores = max(job.maxCores, job.cpuCores)
+                }
             }
             job.footprint = footprint
             job.peak = max(job.peak, footprint)
@@ -251,11 +263,6 @@ public final class Runner {
             job.samples += 1
             running[pid] = job
         }
-    }
-
-    /// Many jobs load first and grow later, so a size is trusted only after 3 calm seconds.
-    private func settled(_ j: Job, _ now: Date) -> Bool {
-        now.timeIntervalSince(j.started) > 3 && j.growthPerSec < Double(20 << 20)
     }
 
     /// Memory this batch's running jobs are still expected to take. Other batches subtract it.
