@@ -29,7 +29,7 @@ public final class Runner {
     /// The most common job type in the batch: what the plan and estimates are about.
     let mainSignature: String
     let say: (String) -> Void
-    let profiles = Profiles()
+    let profiles: Profiles
     let reserve: UInt64
     public let logDir: URL
     private let statusFile: URL
@@ -42,13 +42,17 @@ public final class Runner {
     /// How much macOS had squeezed out of apps, sampled once a second over the last minute.
     private var squeezeLog: [(at: Date, bytes: UInt64)] = []
     private var brakeUntil = Date.distantPast
+    /// Since when a big lone job has waited for room.
+    private var bigWaitSince: Date?
     private let started = Date()
     private let cores = ProcessInfo.processInfo.activeProcessorCount
     public static var stopRequested = false
 
     public init(commands: [String], maxParallel: Int?, label: String?, say: @escaping (String) -> Void) {
         self.commands = commands
-        signatures = commands.map(Runner.signature)
+        let profiles = Profiles()
+        self.profiles = profiles
+        signatures = commands.map { Runner.signature($0, peak: profiles.peak) }
         self.maxParallel = maxParallel
         mainSignature = Dictionary(grouping: signatures, by: { $0 }).max { $0.value.count < $1.value.count }?.key ?? "job"
         self.label = label ?? mainSignature
@@ -137,7 +141,18 @@ public final class Runner {
             // nothing: a Blender bake loads at 200 MB, sits still, then grows to 5 GB once it renders.
             else if !same.isEmpty { break }
             else { need = 0 }
-            if !running.isEmpty && need > room { break } // a lone job always runs, so the batch always moves
+            // A lone job runs even without room, so the batch always moves. Not one known to need 1 GB or more than is
+            // really free (another batch's Blender, apps): it waits, at most 10 minutes, so nothing waits forever.
+            let free = Governor.reallyFree(status)
+            let big = need >= Governor.bigBytes && need > free && now.timeIntervalSince(bigWaitSince ?? now) < 600
+            if (!running.isEmpty && need > room) || (running.isEmpty && big) {
+                if running.isEmpty, bigWaitSince == nil {
+                    bigWaitSince = now
+                    say("Waiting for room: \(sig) needs about \(formatBytes(UInt64(need))), \(formatBytes(UInt64(max(0, free)))) is free.")
+                }
+                break
+            }
+            bigWaitSince = nil
             guard launch(idx) else { pending.removeFirst(); failed += 1; continue }
             pending.removeFirst()
             room -= need
@@ -152,17 +167,20 @@ public final class Runner {
         // A timing at 1 at a time says nothing about running side by side, so it alone doesn't make 1 the best.
         // (Learning a job one copy at a time first had locked every later batch to 1 or 2 at a time.)
         guard speeds.keys.contains(where: { $0 > 1 }),
-              let best = speeds.max(by: { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds })?.key else {
+              let best = Profiles.fastest(speeds) else {
             let c = profiles.cores(sig) ?? same.map(\.maxCores).max().flatMap { $0 > 0.3 ? $0 : nil }
             guard let c else { return Int.max } // nothing known yet: memory decides
             return max(1, Int((Double(cores) / max(c, 0.5)).rounded()))
         }
         let remaining = pending.filter { signatures[$0] == sig }.count + same.count
-        // Once per batch, try the neighbour with the fewest measurements, until each has 3.
-        // On a busy Mac a single timing is noise; a few let the real winner show.
+        // Once per batch, try a neighbour, until each has 3 measurements: on a busy Mac a single timing is noise.
+        // Double first when nothing above the best has been tried (TCP slow start's idea): stepping up by one, five
+        // batches could stall at 2 at a time when 4 was best.
         if explore, !explored.contains(sig) {
             explored.insert(sig)
-            let candidates = [best + 1, best - 1].filter { $0 >= 1 && remaining >= $0 && (speeds[$0]?.runs ?? 0) < 3 }
+            let untriedAbove = !speeds.keys.contains { $0 > best }
+            let candidates = (untriedAbove && best > 1 ? [best * 2] : [best + 1, best - 1])
+                .filter { $0 >= 1 && remaining >= $0 && (speeds[$0]?.runs ?? 0) < 3 }
             if let k = candidates.min(by: { (speeds[$0]?.runs ?? 0) < (speeds[$1]?.runs ?? 0) }) {
                 exploring[sig] = (k, done)
                 say("trying \(k) at a time to see if it's faster than \(best)")
@@ -321,14 +339,22 @@ public final class Runner {
 
     // MARK: - Naming
 
-    /// The same name the governor uses: the program, plus the script for interpreters.
-    static func signature(_ command: String) -> String {
-        let words = command.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
-            .drop { $0.contains("=") && !$0.hasPrefix("-") } // skip FOO=bar prefixes
-        guard let first = words.first else { return "job" }
-        return Governor.signature(first, Array(words))
+    /// The same name the governor uses: the program, plus the script for interpreters. For a chain of steps, the
+    /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
+    /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
+    static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
+        let steps = command.components(separatedBy: CharacterSet(charactersIn: "&|;\n")).compactMap { step -> String? in
+            let words = step.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'()")) }
+                .drop { ($0.contains("=") && !$0.hasPrefix("-")) || wrappers.contains($0) } // FOO=bar, nohup, time
+            guard let first = words.first, !setup.contains(first) else { return nil }
+            return Governor.signature(first, Array(words))
+        }
+        return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
     }
+    private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", ""]
+    private static let setup: Set<String> = ["cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
+                                             "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "["]
 
     public static func duration(_ s: Double) -> String {
         s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"

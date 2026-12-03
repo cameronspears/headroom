@@ -192,7 +192,8 @@ WORK=2000000000
 for b in 1 2 3 4 5; do for i in $(seq 12); do echo "$T/tunejob 4 $WORK"; done | "$H" run > "$T/tune-$b.log" 2>&1; done
 CHOSEN=$(python3 -c "
 import json; d = json.load(open('$T/profiles.json')).get('tunejob', {}).get('speed', {})
-print(max(d, key=lambda k: int(k) / d[k]['seconds']) if d else 1)")
+r = {int(k): int(k) / v['seconds'] for k, v in d.items()}
+print(min(k for k in r if r[k] >= 0.9 * max(r.values())) if d else 1)")
 SIZES=$(printf '%s\n' 1 2 3 4 6 "$CHOSEN" | sort -un)
 : > "$T/sweep.txt"
 for round in 1 2 3; do
@@ -211,7 +212,8 @@ for line in open(f"{T}/sweep.txt"):
 med = {k: statistics.median(v) for k, v in rates.items()}
 best = max(med, key=med.get)
 d = json.load(open(f"{T}/profiles.json")).get("tunejob", {}).get("speed", {})
-chosen = int(max(d, key=lambda k: int(k) / d[k]["seconds"])) if d else None
+rate = {int(k): int(k) / v["seconds"] for k, v in d.items()}  # same rule as Profiles.fastest: smallest within 10% of the fastest
+chosen = min(k for k in rate if rate[k] >= 0.9 * max(rate.values())) if d else None
 table = "  ".join(f"{k}: {med[k]:.2f} jobs/s (range {min(rates[k]):.2f}-{max(rates[k]):.2f})" for k in sorted(med))
 if chosen is None: print(f"FAIL  5 tuning: learned nothing. Medians: {table}")
 elif chosen not in med: print(f"SKIP  5 tuning: picked {chosen} at a time, which the sweep didn't measure. Medians: {table}")

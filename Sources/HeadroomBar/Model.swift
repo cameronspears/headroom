@@ -70,6 +70,8 @@ final class Model {
         guard governor == nil, let governor = Governor() else { return }
         self.governor = governor
         governor.mode = enforcing ? .enforce : .watch
+        governor.keepOnTime()
+        governor.onBirth { [weak self] in MainActor.assumeIsolated { self?.govern() } }
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.govern() }
         }

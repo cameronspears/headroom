@@ -22,7 +22,7 @@ public final class Governor {
         // so a copy held as a shell is still held, and tracked, as the program.
         public internal(set) var name: String
         public internal(set) var signature: String
-        /// Copies of one program started by one parent. Nil for jobs that can't be part of a crowd.
+        /// Copies one parent started at once: its pid and the burst. Nil for jobs that can't be part of a crowd.
         public internal(set) var crowd: String?
         /// An agent started by another agent or a script (like `claude -p`). Held only at birth, never mid-task.
         public internal(set) var isAgent: Bool
@@ -34,6 +34,8 @@ public final class Governor {
         public internal(set) var growthPerSec: Double = 0
         /// How fast it and everything it started are growing. A shell sits still while the program it ran fills memory.
         public internal(set) var treeGrowthPerSec: Double = 0
+        /// Since when its tree has been calm (barely growing). Nil while it grows.
+        var calmSince: TimeInterval?
         public internal(set) var cpuCores: Double = 0
         public internal(set) var state: State = .running
         public internal(set) var pausedAt: Date?
@@ -41,7 +43,7 @@ public final class Governor {
         public internal(set) var waitSeconds: Double = 0
         /// Decided at first sight: crowd copies are let in or held; everything else just runs.
         var seen = false
-        /// It ran alongside another copy of itself. Only these teach recent sizes: a script's one-off forks (like
+        /// It ran alongside another copy of itself. Only these teach sizes: a script's one-off forks (like
         /// `$(seq 16)`) finish at 1 MB and would make its background copies look small just before they grow.
         var inCrowd = false
         /// What was stopped along with it (it and its children), so exactly those are resumed.
@@ -132,6 +134,19 @@ public final class Governor {
     }
     private var scans = 0
     private var lastTick: Date?
+    /// Each parent's latest burst of children: when the last one was born, and the burst's name.
+    private var bursts: [Int32: (last: TimeInterval, id: TimeInterval)] = [:]
+    /// A crowd is the children one parent started within 2 s of each other, whatever they're called. A copy's name
+    /// changes as it starts (a fork of the script, then `sh -c`, then the program), and on a busy Mac copies are first
+    /// seen at any of those steps: grouped by name, one crowd of 16 split into 6, and each part let one in.
+    private func burst(_ ppid: Int32, _ started: TimeInterval) -> String {
+        let b = bursts[ppid]
+        let id = b.map { started - $0.last < 2 ? $0.id : started } ?? started
+        bursts[ppid] = (max(b?.last ?? 0, started), id)
+        return "\(ppid) \(id)"
+    }
+    /// When each crowd last let a copy in. One that hasn't for a minute, while there is some room, lets its oldest in.
+    private var lastProgress: [String: Date] = [:]
     private let lockFD: Int32
 
     /// Returns nil if another governor (the app or `headroom govern`) is already running.
@@ -149,6 +164,59 @@ public final class Governor {
 
     deinit { resumeAll(reason: "Governor stopped"); profiles.flush(); close(lockFD) }
 
+    /// Keep the watcher on time: a copy has to be caught at birth, before it fills memory. Opts out of App Nap and
+    /// timer coalescing, and asks for the highest priority. Under heavy CPU load a late look found 16 copies
+    /// already 45 MB each, too late to hold.
+    public func keepOnTime() {
+        activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                                                         reason: "Holding crowds at birth needs a look every 0.1 s")
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+    }
+    private var activity: NSObjectProtocol?
+
+    // MARK: - Births, the moment they happen
+
+    private var kq: Int32 = -1
+    private var birthSource: DispatchSourceRead?
+    private var watched: Set<Int32> = []
+    private var lastBirthLook = Date.distantPast, birthLookPending = false
+
+    /// Calls `look` the instant a watched process starts a child, instead of waiting up to 0.1 s for the next tick.
+    /// Under heavy CPU load the tick ran late and 16 copies were already 45 MB each when first seen, too late to hold.
+    /// The kernel tells us (kqueue, NOTE_FORK); the ticks stay as a safety net. Looks are at most every 20 ms.
+    public func onBirth(_ look: @escaping () -> Void) {
+        kq = kqueue()
+        guard kq >= 0 else { return }
+        let source = DispatchSource.makeReadSource(fileDescriptor: kq, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            var events = Array(repeating: kevent(), count: 64), none = timespec()
+            while kevent(self.kq, nil, 0, &events, 64, &none) == 64 {}
+            guard !self.birthLookPending else { return }
+            let wait = 0.02 - Date().timeIntervalSince(self.lastBirthLook)
+            self.birthLookPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, wait)) {
+                self.birthLookPending = false
+                self.lastBirthLook = Date()
+                look()
+            }
+        }
+        source.resume()
+        birthSource = source
+    }
+
+    /// Asks the kernel to report when any of these processes starts a child. Exited ones drop out by themselves.
+    private func watchForBirths(_ pids: [Int32], alive: Set<Int32>?) {
+        guard kq >= 0 else { return }
+        if let alive { watched.formIntersection(alive) }
+        let new = pids.filter { watched.insert($0).inserted }
+        guard !new.isEmpty else { return }
+        var changes = new.map { kevent(ident: UInt($0), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_CLEAR | EV_RECEIPT),
+                                       fflags: UInt32(NOTE_FORK), data: 0, udata: nil) }
+        var receipts = changes
+        _ = kevent(kq, &changes, Int32(changes.count), &receipts, Int32(receipts.count), nil)
+    }
+
     // MARK: - The loop
 
     /// One look at the system and one round of decisions. Call ~10 times a second; `headroom bench-tick` measures its cost.
@@ -161,10 +229,11 @@ public final class Governor {
             var job: Job
             if let old = jobs[lite.pid], old.started == lite.started {
                 job = old
-                (job.name, job.signature, job.crowd, job.isAgent) = (lite.name, lite.signature, lite.crowd, lite.isAgent)
+                (job.name, job.signature, job.isAgent) = (lite.name, lite.signature, lite.isAgent)
+                job.crowd = job.crowd ?? lite.crowd.map { burst($0, lite.started) }
             } else {
                 job = Job(pid: lite.pid, ppid: lite.ppid, started: lite.started, name: lite.name, signature: lite.signature,
-                          crowd: lite.crowd, isAgent: lite.isAgent)
+                          crowd: lite.crowd.map { burst($0, lite.started) }, isAgent: lite.isAgent)
                 // Only a newborn can be held. Anything older when first seen (say, when Headroom starts) has
                 // already begun its work, and holding it would be freezing it mid-task.
                 job.seen = now.timeIntervalSince1970 - lite.started > 1
@@ -194,6 +263,8 @@ public final class Governor {
             }
             next[pid]!.tree = after
             next[pid]!.treePeak = max(next[pid]!.treePeak, after)
+            let calm = next[pid]!.treeGrowthPerSec < max(Double(1 << 20), Double(after) / 20)
+            next[pid]!.calmSince = calm ? next[pid]!.calmSince ?? now.timeIntervalSince1970 : nil
         }
         children = kids
 
@@ -208,8 +279,9 @@ public final class Governor {
         }
         for (pid, old) in jobs where next[pid]?.started != old.started {
             if letGo.contains(pid) { decisions[pid] = nil; continue }
-            // A finished copy has shown its crowd's true size.
-            if let c = old.crowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }
+            // A finished copy has shown its crowd's true size, if it was a real copy: a script's one-off fork with the
+            // same name (`$(seq 16)`) finished at 0 MB and let 12 waiting copies in at once.
+            if let c = old.crowd, old.inCrowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }
             let recent = recentPeaks[old.signature].flatMap { now.timeIntervalSince($0.seen) < 3600 ? $0.peaks : nil } ?? []
             if old.inCrowd { recentPeaks[old.signature] = (Array((recent + [old.treePeak]).suffix(32)), now) }
             // Learn from jobs big enough to matter, and only once they'd finished growing. One killed halfway
@@ -230,20 +302,31 @@ public final class Governor {
         }
         profiles.saveIfNeeded()
         crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
-        if scans % 600 == 0 { recentPeaks = recentPeaks.filter { now.timeIntervalSince($0.value.seen) < 3600 } }
+        if scans % 600 == 0 {
+            recentPeaks = recentPeaks.filter { now.timeIntervalSince($0.value.seen) < 3600 }
+            bursts = bursts.filter { now.timeIntervalSince1970 - $0.value.last < 3600 }
+        }
         jobs = next
         decide(now: now)
     }
 
     static let growing = Double(20 << 20)   // bytes/s: still allocating
+    /// A job this big waits for room even when it's the only one of its kind.
+    static let bigBytes: Int64 = 1 << 30
+    /// What a lone big job is measured against: memory that's free right now, minus what other batches have reserved.
+    static func reallyFree(_ s: MemoryStatus) -> Int64 { Int64(s.availableBytes) - Int64(Runner.reservedByOthers()) }
     /// A crowd copy whose size isn't known yet is counted as needing this much until it shows its size.
     static let unknownCost: Int64 = 256 << 20
 
     /// A job has "settled" once it has run half a second and all but stopped growing: under 5% of its
     /// size a second (a fixed speed would call a small job that loads slowly "done" halfway through).
     /// If it grows again later, the guess rises with it and the copies already let in reserve the difference.
+    /// It must stay calm for a full second, not one look: a copy filling memory can pause for a moment midway.
+    /// And it must have done some work (50 ms of CPU), or waited 10 s: on a busy Mac a starved copy sits at 0 MB,
+    /// not growing, and counting it as settled let 12 waiting copies in at once (777 MB against a 315 MB limit).
     func settled(_ j: Job, now: Date) -> Bool {
-        now.timeIntervalSince1970 - j.started > 0.5 && j.treeGrowthPerSec < max(Double(1 << 20), Double(j.tree) / 20)
+        let t = now.timeIntervalSince1970, age = t - j.started
+        return age > 0.5 && j.calmSince.map { t - $0 >= 1 } == true && (j.cpuNanos >= 50_000_000 || age > 10)
     }
 
     /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
@@ -300,6 +383,7 @@ public final class Governor {
             room -= max(need(j), Int64(max(0, j.treeGrowthPerSec) * 2))
         }
         let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
+        lastProgress = lastProgress.filter { members[$0.key] != nil }
         for (_, copies) in members where copies.count > 1 { for j in copies where !j.inCrowd { jobs[j.pid]?.inCrowd = true } }
         // How many copies of each crowd are running now; kept current as copies are let in or held below.
         var runningIn = members.mapValues { $0.filter { $0.seen && $0.state == .running }.count }
@@ -314,16 +398,31 @@ public final class Governor {
         let braking = now < brakeUntil
         for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
             let n = need(j)
+            // Only when there is room, just less than the cautious guess: then a crowd mixing a long-running job with
+            // workers can't wait forever. When memory is really full (48 agents that can't all fit), they keep waiting.
+            let stuck = room > 0 && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
             let fits = !braking && n <= room
-            if alone || fits {
-                if j.state == .paused { resume(j.pid, why: alone ? "nothing else in its group is running" : "room for it now") }
+            // A copy with nothing else in its group goes even without room, so every group moves. Not one known to need
+            // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
+            // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
+            let waited = now.timeIntervalSince1970 - j.started
+            let tooBig = n >= Self.bigBytes && n > Self.reallyFree(status) && waited < 600
+            if fits || ((alone || stuck) && !tooBig) {
+                if j.state == .paused {
+                    resume(j.pid, why: fits ? "room for it now" : n >= Self.bigBytes ? "it waited 10 minutes, so it goes"
+                        : alone ? "nothing else in its group is running" : "its group let nothing in for a minute, so one goes")
+                }
+                lastProgress[j.crowd!] = now
                 jobs[j.pid]?.seen = true
                 runningIn[j.crowd!]! += 1
                 room -= n
             } else if !j.seen {
                 jobs[j.pid]?.seen = true
-                hold(j.pid, why: "waiting for room: \(members[j.crowd!]!.count) copies of \(j.name) started at once")
+                if lastProgress[j.crowd!] == nil { lastProgress[j.crowd!] = now }
+                let copies = members[j.crowd!]!.count
+                hold(j.pid, why: copies > 1 ? "waiting for room: \(copies) copies of \(j.name) started at once"
+                    : "waiting for room: it needs about \(formatBytes(UInt64(n))) and \(formatBytes(UInt64(max(0, Self.reallyFree(status))))) is free")
             }
         }
     }
@@ -414,7 +513,7 @@ public final class Governor {
 
     // MARK: - Who counts as agent work
 
-    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: String?; let isAgent: Bool }
+    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: Int32?; let isAgent: Bool }
 
     /// Processes started by an AI agent: anything below an agent in the process tree (including agents
     /// that scripts start, like 48 copies of `claude -p`), plus jobs that were disowned (parent gone) but
@@ -461,6 +560,7 @@ public final class Governor {
 
         let now = Date()
         result = []
+        var forkWatch: [Int32] = []
         // A session you opened: an agent that has a parent to itself (the Claude app gives each session its
         // own wrapper; each terminal tab has its own shell), or was opened by an app. Many agents under one
         // parent are a script's swarm, and agents started by agents are sub-agents: both are agent work.
@@ -475,8 +575,9 @@ public final class Governor {
             return agentsUnder[ppid, default: 0] < 2
         }
         func lite(_ pid: Int32, _ i: proc_bsdinfo) -> Lite {
-            let d = details(pid, i), ppid = Int32(i.pbi_ppid)
-            let crowd = ppid > 1 && !isSession(ppid) ? "\(ppid) \(d.signature)" : nil
+            let d = details(pid, i), ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
+            // The parent (tick() adds which burst). A disowned job has lost its parent, so the shell's group stands in.
+            let crowd: Int32? = ppid > 1 ? (isSession(ppid) ? nil : ppid) : pgid != pid && pgid > 1 ? -pgid : nil
             return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent)
         }
         for (pid, i) in info where pid != me {
@@ -486,19 +587,25 @@ public final class Governor {
             let inTree = scope == nil && underAgent(ppid)
             let disowned = ppid == 1 && pgid != pid && pgid > 1
             if scope == nil, !inTree, !disowned, agentGroups[pgid] == nil, !isAgent(pid, i) { continue }
+            if scope == nil { forkWatch.append(pid) } // agent work and its sessions: where crowds are born
             guard !isSession(pid), !underRunner(pid),
                   !(Self.isRealApp && details(pid, i).isProofJob) else { continue } // keep proof jobs out of real learning, but never hide them from the watcher under test
             if let parent = info[ppid], details(ppid, parent).isApp { continue }
-            if details(pid, i).isApp, ppid == 1 { continue } // an app you opened
+            // An app you opened. An app an agent started and then disowned (`blender … &` from a shell that exits) is
+            // agent work, and still carries that shell's group: skipping it let a 6.4 GB Blender run unseen, and the Mac froze.
+            if details(pid, i).isApp, ppid == 1, !disowned { continue }
             if let scope {
                 var cur = ppid, hops = 0, inside = false
                 while cur > 1, hops < 64, let ci = info[cur] { if cur == scope { inside = true; break }; cur = Int32(ci.pbi_ppid); hops += 1 }
                 guard inside else { continue }
             }
             if inTree { agentGroups[pgid] = now }
+            if scope != nil { forkWatch.append(pid) }
             result.append(lite(pid, i))
         }
         agentGroups = agentGroups.filter { now.timeIntervalSince($0.value) < 6 * 3600 }
+        if let scope { forkWatch.append(scope) }
+        watchForBirths(forkWatch, alive: full ? Set(pids) : nil)
         return result
     }
 

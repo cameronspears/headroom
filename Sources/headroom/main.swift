@@ -100,6 +100,7 @@ case "govern":
     // Run the governor in this terminal (the menu bar app runs the same thing in the background).
     guard let gov = Governor() else { print("A governor is already running (probably the Headroom app)."); exit(1) }
     if let i = args.firstIndex(of: "--scope"), i + 1 < args.count { gov.scope = Int32(args[i + 1]) }
+    gov.keepOnTime()
     gov.mode = args.contains("--watch") ? .watch : .enforce
     print("Governing \(gov.scope.map { "process \($0) and its children" } ?? "agent jobs"). Keeping \(formatBytes(gov.reserveBytes)) free. Ctrl-C to stop (paused jobs are resumed).")
     var shown = 0
@@ -110,6 +111,7 @@ case "govern":
         src.setEventHandler { gov.resumeAll(reason: "governor stopped"); gov.profiles.flush(); flush(gov); exit(0) }
         src.resume(); keep.append(src)
     }
+    gov.onBirth { gov.tick(); flush(gov) }
     Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in gov.tick(); flush(gov) }
     RunLoop.main.run()
 
@@ -274,7 +276,7 @@ case "learned":
         print("\(formatBytes(p.peak))\(cpu)\(time)  \(p.signature)  (\(p.runs) run\(p.runs == 1 ? "" : "s"))")
         let speeds = profiles.speeds(p.signature).sorted { $0.key < $1.key }
         if !speeds.isEmpty {
-            let best = speeds.max { Double($0.key) / $0.value.seconds < Double($1.key) / $1.value.seconds }!.key
+            let best = Profiles.fastest(profiles.speeds(p.signature))
             print("    " + speeds.map { "\($0.key) at a time: \(String(format: "%.0f", $0.value.seconds))s each\($0.key == best ? " (fastest)" : "")" }.joined(separator: " · "))
         }
     }

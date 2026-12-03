@@ -61,6 +61,14 @@ public final class Profiles {
     public func cores(_ signature: String) -> Double? { entry(signature)?.cores }
     public func seconds(_ signature: String) -> Double? { entry(signature)?.seconds }
 
+    /// The batch size to use: the smallest within 10% of the fastest measured. Past the cores, sizes tie within
+    /// noise, and the larger one only takes over the Mac (12 CPU-heavy jobs at once "won" by a hair).
+    public static func fastest(_ speeds: [Int: Speed]) -> Int? {
+        func jobsPerSecond(_ k: Int) -> Double { Double(k) / speeds[k]!.seconds }
+        guard let top = speeds.keys.map(jobsPerSecond).max() else { return nil }
+        return speeds.keys.sorted().first { jobsPerSecond($0) >= 0.9 * top }
+    }
+
     public func speeds(_ signature: String) -> [Int: Speed] {
         Dictionary(uniqueKeysWithValues: (entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
     }
