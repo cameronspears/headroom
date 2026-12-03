@@ -279,6 +279,11 @@ public final class Governor {
         }
         for (pid, old) in jobs where next[pid]?.started != old.started {
             if letGo.contains(pid) { decisions[pid] = nil; continue }
+            // A held job killed while paused leaves its children frozen, and nobody else will wake them: an orphaned
+            // `git status` sat stopped for 15 minutes. Wake every child still alive.
+            if old.state == .paused, mode == .enforce {
+                for (c, t) in old.frozen where c != pid { if let i = Proc.bsdInfo(c), startTime(i) == t { kill(c, SIGCONT) } }
+            }
             // A finished copy has shown its crowd's true size, if it was a real copy: a script's one-off fork with the
             // same name (`$(seq 16)`) finished at 0 MB and let 12 waiting copies in at once.
             if let c = old.crowd, old.inCrowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }

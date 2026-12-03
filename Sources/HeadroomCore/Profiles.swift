@@ -9,6 +9,8 @@ public final class Profiles {
     struct Entry: Codable {
         var peak: UInt64
         var runs: Int
+        /// A run far bigger than any before, set aside until a second one shows it's real.
+        var setAside: UInt64?
         var cores: Double?
         var seconds: Double?
         /// Seconds per job at each batch size ("2" = two at a time). The tuner's raw data.
@@ -78,6 +80,15 @@ public final class Profiles {
     @discardableResult
     public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0) -> Bool {
         let old = entries[signature]
+        if peak >= Governor.heavyBytes { appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited) }
+        // A run 8x bigger than a known job ever was waits for a second like it before it counts. A test reading
+        // /dev/zero logged weft at 98.3 GB against 35 MB normally, and every weft run then waited behind it.
+        // Replayed over 7,896 recorded heavy runs, this changed no other estimate.
+        if var e = old, e.runs >= 2, e.setAside == nil, peak > 8 * e.peak {
+            e.setAside = peak; e.runs += 1
+            entries[signature] = e; changed.insert(signature)
+            return false
+        }
         let n = Double(min(old?.runs ?? 0, 9))
         func avg(_ a: Double?, _ b: Double?) -> Double? {
             guard let b else { return a }
@@ -90,7 +101,6 @@ public final class Profiles {
                                    cores: avg(old?.cores, cores), seconds: avg(old?.seconds, seconds > 0 ? seconds : nil),
                                    speed: old?.speed)
         changed.insert(signature)
-        if peak >= Governor.heavyBytes { appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited) }
         return old == nil
     }
 
