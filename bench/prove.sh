@@ -312,6 +312,16 @@ python3 -c "import sys; sys.exit(0 if $gov_t <= $free_t + 1.0 else 1)" \
     && pass "6c tiny crowd: $N copies took ${gov_t}s with Headroom, ${free_t}s without (allowed: 1s more); $held held briefly until the first showed its size" \
     || fail "6c tiny crowd: $N copies took ${gov_t}s with Headroom, ${free_t}s without; $held held"
 
+# 6f. Once a kind of job is known to be tiny, its copies are never held, even with no room at all.
+# Two waves under one watcher with a 1 MB limit: the first teaches it the size, the second must all start at once.
+( sleep 1; for i in $(seq 12); do "$T/smalljob" 0.001 0.5 & done; wait
+  wc -l < "$T/gov-6f.log" > "$T/mark6f"; for i in $(seq 12); do "$T/smalljob" 0.001 0.5 >> "$T/done-6f" 2>&1 & done; wait ) > /dev/null 2>&1 &
+P=$!; G=$(govern 1 6f --scope $P); wait_for $P; kill $G 2>/dev/null
+late=$(tail -n +$(( $(cat "$T/mark6f") + 1 )) "$T/gov-6f.log" | grep -c "Holding"); done_n=$(finished 6f)
+# One may still be caught in the instant before it becomes the program (it is still a copy of the shell then).
+[ "$late" -le 1 ] && [ "$done_n" -eq 12 ] && pass "6f known-tiny jobs: $late of 12 held, with a 1 MB limit and no room (11 before the rule)" \
+    || fail "6f known-tiny jobs: $late of 12 held ($done_n finished)"
+
 # 6d. A lone job is never touched, however far over the limit it is.
 P=$(start_crowd 6d 1 "$T/proofjob" "$MB6" 2); G=$(govern 1 6d --scope $P); mon=$(watch_stops "$T/proofjob" "$T/s6d")
 wait_for $P; kill $mon $G 2>/dev/null; read maxp _ _ < "$T/s6d"

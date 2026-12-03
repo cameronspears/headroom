@@ -159,8 +159,9 @@ What it will never do:
 
 **The watcher: crowds.** A crowd is several copies of one program started by one parent: a script's 48 agents, `xargs -P`, a pool of workers. A copy's cost is its whole tree, so an agent counts together with the compiler it runs.
 1. **Extra copies start only when they fit.** The first copy always runs. Each further copy starts if the memory it will need is free; otherwise it waits from birth, before it has taken anything, and starts oldest first as room appears. What a copy needs comes from copies of the same crowd that have settled or finished, plus a 20% margin. Until one has shown its size, each new copy counts as 256 MB. Copies already running keep their expected growth reserved.
-2. **Every crowd keeps moving.** A crowd with nothing running always gets one copy back, so nothing waits forever.
-3. **A brake, not a safety net.** If the Mac starts writing to swap, no new copies start for a few seconds. Nothing already running is ever paused. There used to be a safety net that paused the newest growing copy when memory looked short. By the rule set before the data came in (one wrong pause and it goes), it was removed: 13 of its 14 pauses froze a compile or script an agent was waiting on, and none came within 2 minutes of the Mac swapping.
+2. **Tiny jobs are never held.** If copies of a kind of job have finished under 32 MB, time after time in the last hour (`git`, `tail`, a small script), new ones start at once. Holding them keeps nothing free and stalls whoever is waiting. Only finished copies count as proof: one still running may be about to grow.
+3. **Every crowd keeps moving.** A crowd with nothing running always gets one copy back, so nothing waits forever.
+4. **A brake, not a safety net.** If the Mac starts writing to swap, no new copies start for a few seconds. Nothing already running is ever paused. There used to be a safety net that paused the newest growing copy when memory looked short. By the rule set before the data came in (one wrong pause and it goes), it was removed: 13 of its 14 pauses froze a compile or script an agent was waiting on, and none came within 2 minutes of the Mac swapping.
 
 Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `SIGCONT` on exactly those.
 

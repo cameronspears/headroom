@@ -320,6 +320,11 @@ public final class Governor {
     static let bigBytes: Int64 = 1 << 30
     /// What a lone big job is measured against: memory that's free right now, minus what other batches have reserved.
     static func reallyFree(_ s: MemoryStatus) -> Int64 { Int64(s.availableBytes) - Int64(Runner.reservedByOthers()) }
+    /// A copy of a kind of job that finished under this size, time after time in the last hour, is never held: holding it keeps almost nothing free and stalls whoever
+    /// waits on it. In 1.7 days, 46,653 of 48,885 holds hit jobs that never passed 32 MB (`weft`, `git`, `tail`),
+    /// which waited 63 hours between them, mostly while 3 GB or more was truly free: the room sum had gone
+    /// below zero on what running copies might still grow into.
+    static let tinyBytes: Int64 = 32 << 20
     /// A crowd copy whose size isn't known yet is counted as needing this much until it shows its size.
     static let unknownCost: Int64 = 256 << 20
 
@@ -407,7 +412,10 @@ public final class Governor {
             // workers can't wait forever. When memory is really full (48 agents that can't all fit), they keep waiting.
             let stuck = room > 0 && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
-            let fits = !braking && n <= room
+            // Only on the word of copies that have finished: a running copy that looks settled at 9 MB may be about
+            // to load 50, and trusting it let a whole swarm through at once (1,313 MB against a 315 MB limit).
+            let tiny = recentPeak(j.signature, now: now) != nil && (costs[j.crowd!] ?? nil).map { $0 < Self.tinyBytes } ?? false
+            let fits = !braking && (n <= room || tiny)
             // A copy with nothing else in its group goes even without room, so every group moves. Not one known to need
             // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
             // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
@@ -415,7 +423,7 @@ public final class Governor {
             let tooBig = n >= Self.bigBytes && n > Self.reallyFree(status) && waited < 600
             if fits || ((alone || stuck) && !tooBig) {
                 if j.state == .paused {
-                    resume(j.pid, why: fits ? "room for it now" : n >= Self.bigBytes ? "it waited 10 minutes, so it goes"
+                    resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes ? "it waited 10 minutes, so it goes"
                         : alone ? "nothing else in its group is running" : "its group let nothing in for a minute, so one goes")
                 }
                 lastProgress[j.crowd!] = now
