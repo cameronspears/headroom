@@ -59,7 +59,11 @@ public final class Runner {
     /// One kqueue wakes the loop the moment a job exits or a stop signal arrives. Polling every 0.25 s left each
     /// slot idle up to a quarter second per job: 40 jobs of 0.05 s took 1.6 s instead of 0.3.
     private let kq = kqueue()
-    static let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+    /// SIGQUIT (Ctrl-backslash) is left alone so it still escapes at once.
+    static let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+    /// The stop signals this batch listens for. One that was already ignored when it started (`nohup`, a shell's
+    /// background job) stays ignored, for the batch and its jobs: `nohup headroom run` must outlive its terminal.
+    private var heard: [Int32] = []
 
     public init(commands: [String], maxParallel: Int?, label: String?, timeout: Double? = nil, expect: String? = nil, say: @escaping (String) -> Void) {
         self.timeout = timeout
@@ -87,12 +91,17 @@ public final class Runner {
     public func run() -> Result {
         // Signals arrive as kqueue events instead of handlers, so nothing runs inside a signal handler and the loop
         // notices at once. SIGHUP too: a closed terminal used to kill the batch and leave its jobs running unseen.
-        var changes = Self.stopSignals.map { sig -> kevent in
-            signal(sig, SIG_IGN)
-            return kevent(ident: UInt(sig), filter: Int16(EVFILT_SIGNAL), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
+        heard = Self.stopSignals.filter { sig in
+            var old = sigaction()
+            sigaction(sig, nil, &old)
+            return unsafeBitCast(old.__sigaction_u.__sa_handler, to: Int.self) != 1 // SIG_IGN is handler 1
+        }
+        for sig in heard { signal(sig, SIG_IGN) }
+        var changes = heard.map { sig in
+            kevent(ident: UInt(sig), filter: Int16(EVFILT_SIGNAL), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
         }
         _ = kevent(kq, &changes, Int32(changes.count), nil, 0, nil)
-        defer { close(kq); for sig in Self.stopSignals { signal(sig, SIG_DFL) } }
+        defer { close(kq); for sig in heard { signal(sig, SIG_DFL) } }
         say(plan())
         var lastSample = Date.distantPast, lastStatus = Date.distantPast
         while !pending.isEmpty || !running.isEmpty {
@@ -248,7 +257,7 @@ public final class Runner {
         posix_spawnattr_setpgroup(&attr, 0)
         var defaults = sigset_t()
         sigemptyset(&defaults)
-        for sig in Self.stopSignals { sigaddset(&defaults, sig) }
+        for sig in heard { sigaddset(&defaults, sig) }
         posix_spawnattr_setsigdefault(&attr, &defaults)
 
         var pid: pid_t = 0
@@ -403,15 +412,20 @@ public final class Runner {
     private func stopAll() {
         say("stopping \(running.count) running job\(running.count == 1 ? "" : "s")")
         failed += running.count
-        for pid in running.keys { kill(-pid, SIGTERM) }
+        // Each job's group, not just its shell: a shell that exits on SIGTERM can leave its children running.
+        var groups = Set(running.keys)
+        for pg in groups { kill(-pg, SIGTERM) }
         let deadline = Date().addingTimeInterval(5)
-        while !running.isEmpty {
+        while !groups.isEmpty {
             for pid in running.keys { var s: Int32 = 0; if waitpid(pid, &s, WNOHANG) == pid { running[pid] = nil } }
-            if running.isEmpty { break }
+            groups = groups.filter { kill(-$0, 0) == 0 }
+            // Something unkillable (stuck in the kernel) can't hold the batch forever either.
+            if groups.isEmpty || Date() > deadline + 5 { break }
             // A job that ignores the polite stop (a trapped SIGTERM) can't hold the batch: kill it.
-            if Date() > deadline { for pid in running.keys { kill(-pid, SIGKILL) } }
+            if Date() > deadline { for pg in groups { kill(-pg, SIGKILL) } }
             nap(seconds: 0.05)
         }
+        running.removeAll()
     }
 
     // MARK: - Status other batches and the app can see
@@ -492,19 +506,30 @@ public final class Runner {
     /// `"/Applications/Google Chrome.app/…"` is one word and `perl -e 'alarm 600; exec'` is one step.
     static func shellSteps(_ command: String) -> [[String]] {
         var steps: [[String]] = [], words: [String] = [], word = "", inWord = false
-        var quote: Character?, escaped = false
-        func endWord() { if inWord { words.append(word) }; word = ""; inWord = false }
-        func endStep() { endWord(); if !words.isEmpty { steps.append(words) }; words = [] }
-        for c in command {
+        var quote: Character?, escaped = false, target = false
+        // A redirection's target is not a word of the command: `node build.js > out.log` is node, and `2>&1` neither
+        // splits the step at its & nor leaves a stray "2" or "1" behind.
+        func endWord() { if inWord { if target { target = false } else { words.append(word) } }; word = ""; inWord = false }
+        func endStep() { endWord(); target = false; if !words.isEmpty { steps.append(words) }; words = [] }
+        let chars = Array(command)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            i += 1
             if escaped { word.append(c); inWord = true; escaped = false; continue }
             if let q = quote {
                 if c == q { quote = nil } else if c == "\\", q == "\"" { escaped = true } else { word.append(c) }
                 continue
             }
+            let next: Character? = i < chars.count ? chars[i] : nil
             switch c {
             case "\\": escaped = true
             case "'", "\"": quote = c; inWord = true
             case " ", "\t": endWord()
+            case ">", "<", "&" where c != "&" || next == ">":
+                if inWord, word.allSatisfy(\.isNumber) { word = ""; inWord = false } else { endWord() } // 2> names a file descriptor
+                while i < chars.count, "<>&|".contains(chars[i]) { i += 1 } // >>, >&, &>, >|, <<
+                target = true
             case ";", "&", "|", "\n", "(", ")", "`": endStep()
             default: word.append(c); inWord = true
             }
@@ -512,12 +537,15 @@ public final class Runner {
         endStep()
         return steps
     }
+    /// Words that run the next one: wrappers, and the shell's own `if`, `while`, `do`… (`while true; do node x; done`).
     private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", "sudo", "command",
-                                                "xargs", "timeout", "gtimeout", "taskpolicy", "arch", "stdbuf", ""]
+                                                "xargs", "timeout", "gtimeout", "taskpolicy", "arch", "stdbuf", "",
+                                                "if", "while", "until", "do", "then", "else", "elif", "!", "{"]
     /// Wrapper flags that take the next word as their value.
     private static let wrapperValueFlags: Set<String> = ["-u", "-g", "-n", "-P", "-I", "-L", "-s", "-o", "-J"]
     private static let setup: Set<String> = ["cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
-                                             "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "[", "trap", "wait", "sleep"]
+                                             "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "[", "trap", "wait", "sleep",
+                                             "for", "case", "select", "function", "done", "fi", "esac", "}"]
 
     public static func duration(_ s: Double) -> String {
         s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"

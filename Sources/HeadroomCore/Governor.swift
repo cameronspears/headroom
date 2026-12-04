@@ -36,6 +36,9 @@ public final class Governor {
         public internal(set) var treePeak: UInt64 = 0
         /// Its tree at the last look that updated rates: what growth is measured from.
         var rateTree: UInt64?
+        /// When rateTree was read. Growth is divided by this job's own gap: a job first seen between ticks had its
+        /// growth spread over time it wasn't watched.
+        var rateAt: TimeInterval = 0
         public internal(set) var growthPerSec: Double = 0
         /// How fast it and everything it started are growing. A shell sits still while the program it ran fills memory.
         public internal(set) var treeGrowthPerSec: Double = 0
@@ -286,15 +289,17 @@ public final class Governor {
             let after = tree(pid)
             // Measured from the last look that updated rates. A job first seen now only gets a starting point: a 3 GB
             // job first seen at startup didn't grow 3 GB in a tenth of a second.
+            let gap = now.timeIntervalSince1970 - next[pid]!.rateAt
             if let before = next[pid]!.rateTree {
-                if rateLook {
-                    if dt < 30 {
+                if rateLook, gap >= Self.minRateGap {
+                    if gap < 30 {
                         next[pid]!.treeGrowthPerSec = next[pid]!.state == .paused ? 0
-                            : 0.5 * next[pid]!.treeGrowthPerSec + 0.5 * (Double(after) - Double(before)) / dt
+                            : 0.5 * next[pid]!.treeGrowthPerSec + 0.5 * (Double(after) - Double(before)) / gap
                     }
                     next[pid]!.rateTree = after
+                    next[pid]!.rateAt = now.timeIntervalSince1970
                 }
-            } else { next[pid]!.rateTree = after }
+            } else { next[pid]!.rateTree = after; next[pid]!.rateAt = now.timeIntervalSince1970 }
             next[pid]!.tree = after
             next[pid]!.treePeak = max(next[pid]!.treePeak, after)
             let calm = next[pid]!.treeGrowthPerSec < max(Double(1 << 20), Double(after) / 20)
@@ -518,7 +523,9 @@ public final class Governor {
         guard ok else { return }
         let cpu = machToNanos(usage.ri_user_time + usage.ri_system_time)
         let dt = now.timeIntervalSince(job.sampledAt)
-        if dt < Self.minRateGap, dt >= 0 { job.footprint = usage.ri_phys_footprint; job.peak = max(job.peak, job.footprint); return }
+        // Too soon for a rate: note the peak only. Taking the footprint too would make the next rate compare
+        // against a reading newer than sampledAt, and read real growth as none.
+        if dt < Self.minRateGap, dt >= 0 { job.peak = max(job.peak, usage.ri_phys_footprint); return }
         if dt < 30 {
             let grow = (Double(usage.ri_phys_footprint) - Double(job.footprint)) / dt
             job.growthPerSec = job.state == .paused ? 0 : 0.5 * job.growthPerSec + 0.5 * grow

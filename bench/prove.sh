@@ -403,9 +403,10 @@ if [ -z "$plain" ] && [ -z "$par" ] && [ -z "$viarun" ] && [ -z "$generic" ] && 
 else fail "8 hook: plain='${plain:0:50}' parallel='${par:0:50}' via-run='${viarun:0:50}' generic='${generic:0:50}' flag='${flag:0:50}' specific='${specific:0:50}'"; fi
 # Job names: wrappers and their flags are skipped, inline code is one kind of job, flags are never names.
 names=$(for c in "nice -n 19 blender -b x.blend" "cd out && FOO=1 time -p ./bigrender a" "node -e 'console.log(1); x()'" \
-    "python3 -m pytest -q" "xargs -P 8 -n 1 ffmpeg -i" "node -r ts-node/register build.ts"; do "$H" bench-name "$c"; done | tr '\n' '|')
-[ "$names" = "blender|bigrender|node -e|python pytest|ffmpeg|node build.ts|" ] \
-    && pass "8f job names: nice -n 19 blender is blender, inline code is 'node -e', python -m pytest is pytest" || fail "8f job names: $names"
+    "python3 -m pytest -q" "xargs -P 8 -n 1 ffmpeg -i" "node -r ts-node/register build.ts" \
+    "cargo build > out.log 2>&1" "while true; do pytest -x; done"; do "$H" bench-name "$c"; done | tr '\n' '|')
+[ "$names" = "blender|bigrender|node -e|python pytest|ffmpeg|node build.ts|cargo|pytest|" ] \
+    && pass "8f job names: nice -n 19 blender is blender, inline code is 'node -e', python -m pytest is pytest, redirections and loops see through" || fail "8f job names: $names"
 echo
 fi
 

@@ -281,8 +281,11 @@ public enum Disk {
             var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
             for pid in pids.prefix(Int(max(0, got))) where pid > 0 {
                 var bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * fdSize))
-                if bytes > 0, Int(bytes) >= fds.count * fdSize {   // more than fit: ask again with room for all
-                    fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fds.count * 8)
+                // A full buffer may have cut the list short (a growing 8x once still could: a database with 5000
+                // files open). Ask how much room it needs and grow until the answer fits with space to spare.
+                while bytes > 0, Int(bytes) >= fds.count * fdSize, fds.count < 1 << 20 {
+                    let need = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)) / fdSize
+                    fds = [proc_fdinfo](repeating: proc_fdinfo(), count: max(fds.count * 2, need + 64))
                     bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * fdSize))
                 }
                 guard bytes > 0 else { continue }
@@ -443,6 +446,9 @@ public enum Disk {
     /// where an install takes a gigabyte and minutes. Returns how many worktrees it helped and whether any were still being created.
     @discardableResult
     public static func adopt() -> (adopted: Int, young: Bool) {
+        // One disk job at a time: two adopting the same worktree at once would race on its temp folder and rename.
+        guard let fd = lock() else { return (0, false) }
+        defer { close(fd) }
         var adopted = 0, young = false
         for folder in worktreeFolders() {
             let repo = ((folder as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
@@ -511,7 +517,8 @@ public enum Disk {
         return freed
     }
 
-    /// Runs a command in its own process group with no input or output. Its exit status, or nil if it couldn't start
+    /// Runs a command in its own session (so its own process group) with no input or output. A session, not just a
+    /// group: run from a terminal, `zsh -lic` in a background group stops itself trying to take the terminal. Its exit status, or nil if it couldn't start
     /// or ran past `limit` seconds (then it and everything it started are stopped).
     static func runGroup(_ argv: [String], limit: Double) -> Int32? {
         var actions: posix_spawn_file_actions_t?
@@ -521,8 +528,7 @@ public enum Disk {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
-        posix_spawnattr_setpgroup(&attr, 0)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
         let cargs = argv.map { strdup($0) } + [nil]
         defer { cargs.forEach { free($0) } }
         var pid: pid_t = 0
