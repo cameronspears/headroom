@@ -28,12 +28,17 @@ cp bench/hogjob "$T/proofjob"; cp bench/hogjob "$T/smalljob"; cp bench/hogjob "$
 mkdir -p "$T/agents"; cp bench/hogjob "$T/agents/claude"   # named like Claude, so Headroom treats it as an agent
 GOVS=()
 cleanup() {
+    [ -d "$T" ] || return 0
     [ -f "$T/samplers" ] && kill $(cat "$T/samplers") 2>/dev/null
     for g in "${GOVS[@]:-}"; do [ -n "$g" ] && kill -TERM "$g" 2>/dev/null; done
     pkill -CONT -f "$T/" 2>/dev/null; pkill -f "$T/" 2>/dev/null
+    [ -f "$T/aborted" ] && cat "$T/aborted"   # say why it stopped before the folder (and the reason) are gone
     if [ -n "${KEEP:-}" ]; then echo "Logs kept in $T"; else rm -rf "$T"; fi
 }
-trap cleanup EXIT INT TERM
+# A stop (Ctrl-C, or the swap watchdog's kill) must end the run. Cleaning up and carrying on deleted the folder
+# mid-run: later sections then failed on missing files, and the watchdog's reason was deleted unread.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 finish() { [ -f "$T/aborted" ] && cat "$T/aborted"; }
 
 PASS=0; FAIL=0; SKIP=0
