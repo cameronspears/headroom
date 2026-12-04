@@ -718,15 +718,19 @@ public final class Governor {
             while let a = rest.first, a.hasPrefix("-") { rest = rest.dropFirst(a == "-C" || a == "-c" ? 2 : 1) }
             return rest.first.map { "git " + $0 } ?? exe
         }
-        guard Self.interpreters.contains(exe),
+        // One name for one interpreter. On a Mac `python3` becomes a stub, then python3, then a binary called `Python`:
+        // judged by that last name every Python script was one kind of job, and each copy changed name as it started,
+        // so what one wave of a crowd taught never applied to the next.
+        let lower = exe.lowercased(), interp = lower.hasPrefix("python") ? "python" : lower
+        guard Self.interpreters.contains(interp),
               let script = args.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return exe }
-        return exe + " " + (script as NSString).lastPathComponent
+        return interp + " " + (script as NSString).lastPathComponent
     }
 
     private func displayName(_ path: String, _ args: [String]) -> String {
-        let exe = (path as NSString).lastPathComponent
         let sig = Self.signature(path, args)
-        return sig == exe || exe == "git" ? sig : sig.replacingOccurrences(of: exe + " ", with: "") + " (\(exe))"
+        guard let sp = sig.firstIndex(of: " "), Self.interpreters.contains(String(sig[..<sp])) else { return sig }
+        return "\(sig[sig.index(after: sp)...]) (\(sig[..<sp]))"
     }
 }
 
