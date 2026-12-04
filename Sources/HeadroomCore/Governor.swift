@@ -34,6 +34,8 @@ public final class Governor {
         /// This job plus everything it started.
         public internal(set) var tree: UInt64 = 0
         public internal(set) var treePeak: UInt64 = 0
+        /// Its tree at the last look that updated rates: what growth is measured from.
+        var rateTree: UInt64?
         public internal(set) var growthPerSec: Double = 0
         /// How fast it and everything it started are growing. A shell sits still while the program it ran fills memory.
         public internal(set) var treeGrowthPerSec: Double = 0
@@ -191,6 +193,8 @@ public final class Governor {
     private var kq: Int32 = -1
     private var birthSource: DispatchSourceRead?
     private var watched: Set<Int32> = []
+    /// Processes the kernel said became a new program since the last scan.
+    private var execed: Set<Int32> = []
     private var lastBirthLook = Date.distantPast, birthLookPending = false
 
     /// Calls `look` the instant a watched process starts a child, instead of waiting up to 0.1 s for the next tick.
@@ -204,7 +208,13 @@ public final class Governor {
         source.setEventHandler { [weak self] in
             guard let self else { return }
             var events = Array(repeating: kevent(), count: 64), none = timespec()
-            while kevent(self.kq, nil, 0, &events, 64, &none) == 64 {}
+            while true {
+                let n = kevent(self.kq, nil, 0, &events, 64, &none)
+                // A process that just became its program: re-read it now. Its old name was kept up to a second, so
+                // the 0.3 s it gets to become its program ran out first, and short programs were learned as the shell.
+                for e in events.prefix(Int(max(0, n))) where e.fflags & UInt32(NOTE_EXEC) != 0 { self.execed.insert(Int32(e.ident)) }
+                if n < 64 { break }
+            }
             guard !self.birthLookPending else { return }
             let wait = 0.02 - Date().timeIntervalSince(self.lastBirthLook)
             self.birthLookPending = true
@@ -268,14 +278,23 @@ public final class Governor {
             return t
         }
         let dt = lastTick.map { now.timeIntervalSince($0) } ?? 0
-        lastTick = now
+        // Rates only from looks far enough apart. A birth look 5 ms after a tick read 5 MB as 1 GB/s, reserved that
+        // for 2 seconds, and held copies that fit.
+        let rateLook = lastTick == nil || dt >= Self.minRateGap
+        if rateLook { lastTick = now }
         for pid in next.keys {
-            let before = next[pid]!.tree, after = tree(pid)
-            // Only for jobs seen last tick: a 3 GB job first seen at startup didn't grow 3 GB in a tenth of a second.
-            if dt > 0, dt < 30, jobs[pid]?.started == next[pid]!.started {
-                next[pid]!.treeGrowthPerSec = next[pid]!.state == .paused ? 0
-                    : 0.5 * next[pid]!.treeGrowthPerSec + 0.5 * (Double(after) - Double(before)) / dt
-            }
+            let after = tree(pid)
+            // Measured from the last look that updated rates. A job first seen now only gets a starting point: a 3 GB
+            // job first seen at startup didn't grow 3 GB in a tenth of a second.
+            if let before = next[pid]!.rateTree {
+                if rateLook {
+                    if dt < 30 {
+                        next[pid]!.treeGrowthPerSec = next[pid]!.state == .paused ? 0
+                            : 0.5 * next[pid]!.treeGrowthPerSec + 0.5 * (Double(after) - Double(before)) / dt
+                    }
+                    next[pid]!.rateTree = after
+                }
+            } else { next[pid]!.rateTree = after }
             next[pid]!.tree = after
             next[pid]!.treePeak = max(next[pid]!.treePeak, after)
             let calm = next[pid]!.treeGrowthPerSec < max(Double(1 << 20), Double(after) / 20)
@@ -331,6 +350,8 @@ public final class Governor {
     }
 
     static let growing = Double(20 << 20)   // bytes/s: still allocating
+    /// Looks closer together than this don't update growth rates.
+    static let minRateGap = 0.05
     /// A job this big waits for room even when it's the only one of its kind.
     static let bigBytes: Int64 = 1 << 30
     /// What a lone big job is measured against: memory that's free right now, minus what other batches have reserved.
@@ -446,6 +467,9 @@ public final class Governor {
         // Newcomers and waiting copies, oldest first. A copy starts if it fits, or if its crowd has
         // nothing else running (so every crowd always moves and nothing waits forever).
         let braking = now < brakeUntil
+        // Read at most once per round: it lists and decodes every batch's status file.
+        var freeNow: Int64?
+        func reallyFree() -> Int64 { if freeNow == nil { freeNow = Self.reallyFree(status) }; return freeNow! }
         for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
             // A copy caught the instant it forked is still a copy of its parent: holding it then freezes it before it
             // becomes its program, so it can never show what it is. Under load most of a 24-copy swarm was caught that
@@ -466,7 +490,7 @@ public final class Governor {
             // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
             // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
             let waited = now.timeIntervalSince1970 - j.started
-            let tooBig = n >= Self.bigBytes && n > Self.reallyFree(status) && waited < 600
+            let tooBig = n >= Self.bigBytes && n > reallyFree() && waited < 600
             if fits || ((alone || stuck) && !tooBig) {
                 if j.state == .paused {
                     resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes ? "it waited 10 minutes, so it goes"
@@ -481,7 +505,7 @@ public final class Governor {
                 if lastProgress[j.crowd!] == nil { lastProgress[j.crowd!] = now }
                 let copies = members[j.crowd!]!.count
                 hold(j.pid, why: copies > 1 ? "waiting for room: \(copies) copies of \(j.name) started at once"
-                    : "waiting for room: it needs about \(formatBytes(UInt64(n))) and \(formatBytes(UInt64(max(0, Self.reallyFree(status))))) is free")
+                    : "waiting for room: it needs about \(formatBytes(UInt64(n))) and \(formatBytes(UInt64(max(0, reallyFree())))) is free")
             }
         }
     }
@@ -494,6 +518,7 @@ public final class Governor {
         guard ok else { return }
         let cpu = machToNanos(usage.ri_user_time + usage.ri_system_time)
         let dt = now.timeIntervalSince(job.sampledAt)
+        if dt < Self.minRateGap, dt >= 0 { job.footprint = usage.ri_phys_footprint; job.peak = max(job.peak, job.footprint); return }
         if dt < 30 {
             let grow = (Double(usage.ri_phys_footprint) - Double(job.footprint)) / dt
             job.growthPerSec = job.state == .paused ? 0 : 0.5 * job.growthPerSec + 0.5 * grow
@@ -578,8 +603,7 @@ public final class Governor {
     static func appendLog(_ texts: [String]) {
         let at = stamp.string(from: Date())
         let line = texts.map { "\(at) \($0)\n" }.joined()
-        if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
-        else { try? Data(line.utf8).write(to: logURL) }
+        Measure.appendBytes(Data(line.utf8), to: logURL)
     }
     private func log(_ text: String) {
         if deciding { pendingLog.append(text) } else { Self.appendLog(text) }
@@ -606,11 +630,13 @@ public final class Governor {
         let pids = Proc.myPids()
         // Between full refreshes, known processes keep their last facts. So if no process started or ended,
         // this scan would give exactly the last answer: reuse it. Most ticks end here.
-        if !full, pids == lastScan.pids, scope == lastScan.scope { return lastScan.result }
+        if !full, execed.isEmpty, pids == lastScan.pids, scope == lastScan.scope { return lastScan.result }
         defer { lastScan = (pids, scope, result) }
         var info = [Int32: proc_bsdinfo](minimumCapacity: lastInfo.count + 32)
+        let fresh = execed
+        execed = []
         for pid in pids {
-            if !full, let known = lastInfo[pid] { info[pid] = known }
+            if !full, !fresh.contains(pid), let known = lastInfo[pid] { info[pid] = known }
             else if let i = Proc.bsdInfo(pid), i.pbi_uid == uid { info[pid] = i }
         }
         lastInfo = info
@@ -708,7 +734,8 @@ public final class Governor {
                             isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run",
                             folder: Proc.workingDirectory(pid))
         if cache.count > 5000 { cache.removeAll() }
-        cache[pid] = (key, value)
+        // A path that couldn't be read (the process was mid-exec or exiting) is asked again next time, not kept as "".
+        if !path.isEmpty { cache[pid] = (key, value) }
         return value
     }
 
@@ -733,7 +760,13 @@ public final class Governor {
         // The script is the first word that isn't a flag or a flag's value. Code given inline (`node -e '…'`,
         // `python -c '…'`) is one kind of job, not a name: 30 lines of JavaScript had become a job's name.
         var rest = args.dropFirst()[...]
-        while let a = rest.first, a.hasPrefix("-") {
+        while let a = rest.first, a.hasPrefix("-") || a.allSatisfy(\.isNumber) {
+            // A shell's one-liner is named by what it runs, the way a batch names it: `sh -c 'cd x && make'` is
+            // "sh -c make". Named by its text, every one-liner was a new, unknown kind of job.
+            if a == "-c", ["sh", "bash", "zsh"].contains(interp), let script = rest.dropFirst().first {
+                let inner = Runner.signature(script)
+                return interp + " -c" + (inner == "job" ? "" : " " + inner)
+            }
             if inlineFlags.contains(a) { return interp + " " + a }
             if a == "-m", rest.count > 1 { return interp + " " + rest.dropFirst().first! } // python -m pytest
             rest = rest.dropFirst(valueFlags.contains(a) ? 2 : 1)

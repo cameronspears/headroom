@@ -173,10 +173,20 @@ public struct Proc: Codable, Identifiable {
         var buf = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return [] }
         let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
-        // Layout: argc, exec path, padding NULs, then argv strings.
-        var parts = buf[4..<size].split(separator: 0, omittingEmptySubsequences: true).map { String(decoding: $0, as: UTF8.self) }
-        if !parts.isEmpty { parts.removeFirst() }
-        return Array(parts.prefix(argc))
+        // Layout: argc, exec path, padding NULs, then argc strings, each ending in a NUL (empty ones too), then the
+        // environment. Skipping every empty string let `trap ''` pull environment strings, tokens included, into args.
+        var i = 4
+        while i < size, buf[i] != 0 { i += 1 }
+        while i < size, buf[i] == 0 { i += 1 }
+        var out: [String] = []
+        out.reserveCapacity(max(0, min(argc, 256)))
+        while out.count < argc, i < size {
+            let start = i
+            while i < size, buf[i] != 0 { i += 1 }
+            out.append(String(decoding: buf[start..<i], as: UTF8.self))
+            i += 1
+        }
+        return out
     }
 
     /// True if this pid still refers to the same process we saw (pids get reused).

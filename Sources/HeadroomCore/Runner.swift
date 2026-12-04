@@ -453,32 +453,71 @@ public final class Runner {
     /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
     /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
     public static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
-        let steps = command.components(separatedBy: CharacterSet(charactersIn: "&|;\n")).compactMap { step -> String? in
-            var words = step.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'()")) }[...]
+        let steps = shellSteps(command).compactMap { step -> String? in
+            var words = step[...]
             // FOO=bar, and wrappers with their own flags and values: `nice -n 19 blender` is blender, not "-n".
             var afterWrapper = false
             while let w = words.first {
-                if wrappers.contains(w) { afterWrapper = true }
+                let name = (w as NSString).lastPathComponent // /usr/bin/time is time
+                if wrappers.contains(name) { afterWrapper = true }
                 else if w.contains("=") && !w.hasPrefix("-") {}
-                else if afterWrapper, w.hasPrefix("-") || w == "{}" || (w.first!.isNumber && w.allSatisfy({ $0.isNumber || ".smhd".contains($0) })) {
+                else if afterWrapper, w.hasPrefix("-") || w == "{}" || (w.first?.isNumber == true && w.allSatisfy({ $0.isNumber || ".smhd".contains($0) })) {
                     if wrapperValueFlags.contains(w) { words = words.dropFirst() } // sudo -u bob, xargs -I %
                 }
                 else { break }
                 words = words.dropFirst()
             }
-            guard let first = words.first, !setup.contains(first), !first.hasPrefix("-") else { return nil }
+            guard var first = words.first, !setup.contains(first), !first.hasPrefix("-") else { return nil }
+            // Runners that fetch and run a package: `npx vitest` is vitest. Named npx, every tool shared one
+            // 5-second record, and a 3-minute build was stopped as hung at 2 minutes.
+            let exe = (first as NSString).lastPathComponent
+            if ["npx", "bunx", "uvx", "pipx"].contains(exe) || (["pnpm", "yarn", "bun", "uv"].contains(exe) && ["exec", "dlx", "x", "run"].contains(words.dropFirst().first ?? "")) {
+                words = words.dropFirst(["npx", "bunx", "uvx", "pipx"].contains(exe) ? 1 : 2)
+                while let w = words.first, w.hasPrefix("-") { words = words.dropFirst() }
+                guard let next = words.first else { return Governor.isJobName(exe) ? exe : nil }
+                first = next
+            }
+            // A shell running a one-liner is named by what the one-liner runs.
+            if ["sh", "bash", "zsh"].contains((first as NSString).lastPathComponent), words.dropFirst().first == "-c", let script = words.dropFirst(2).first {
+                let inner = signature(script, peak: peak)
+                if inner != "job" { return inner }
+            }
             let sig = Governor.signature(first, Array(words))
             return Governor.isJobName(sig) ? sig : nil
         }
         return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
+    }
+
+    /// A command line as the shell reads it: steps (split at ; & | and newlines) of words, with quotes honoured, so
+    /// `"/Applications/Google Chrome.app/…"` is one word and `perl -e 'alarm 600; exec'` is one step.
+    static func shellSteps(_ command: String) -> [[String]] {
+        var steps: [[String]] = [], words: [String] = [], word = "", inWord = false
+        var quote: Character?, escaped = false
+        func endWord() { if inWord { words.append(word) }; word = ""; inWord = false }
+        func endStep() { endWord(); if !words.isEmpty { steps.append(words) }; words = [] }
+        for c in command {
+            if escaped { word.append(c); inWord = true; escaped = false; continue }
+            if let q = quote {
+                if c == q { quote = nil } else if c == "\\", q == "\"" { escaped = true } else { word.append(c) }
+                continue
+            }
+            switch c {
+            case "\\": escaped = true
+            case "'", "\"": quote = c; inWord = true
+            case " ", "\t": endWord()
+            case ";", "&", "|", "\n", "(", ")", "`": endStep()
+            default: word.append(c); inWord = true
+            }
+        }
+        endStep()
+        return steps
     }
     private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", "sudo", "command",
                                                 "xargs", "timeout", "gtimeout", "taskpolicy", "arch", "stdbuf", ""]
     /// Wrapper flags that take the next word as their value.
     private static let wrapperValueFlags: Set<String> = ["-u", "-g", "-n", "-P", "-I", "-L", "-s", "-o", "-J"]
     private static let setup: Set<String> = ["cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
-                                             "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "["]
+                                             "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "[", "trap", "wait", "sleep"]
 
     public static func duration(_ s: Double) -> String {
         s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"

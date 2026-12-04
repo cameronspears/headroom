@@ -20,17 +20,22 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
     // nothing about this command. Only specific programs or scripts get a size note.
     // One note per program however it's capitalised (the watcher learns `Blender`, a batch learns `blender`): the biggest.
-    let heavy = Dictionary(grouping: Profiles().all.filter { p in
-        p.peak >= 500 << 20 && !Governor.isGenericName(p.signature) && words.contains(p.signature.split(separator: " ").last.map { String($0).lowercased() } ?? "")
-    }, by: { $0.signature.lowercased() }).values.compactMap { $0.max { $0.peak < $1.peak } }.sorted { $0.peak > $1.peak }
+    // Every word of the name must be in the command (an interpreter by its start, so `python3` matches "python"):
+    // matched on its last word alone, `echo set an alarm` was warned about a 2.8 GB `perl alarm`.
+    func mentioned(_ signature: String) -> Bool {
+        let parts = signature.lowercased().split(separator: " ").map(String.init)
+        return parts.enumerated().allSatisfy { i, part in
+            i == 0 && parts.count > 1 ? words.contains { $0.hasPrefix(part) } : words.contains(part)
+        }
+    }
+    let heavy = Dictionary(grouping: Profiles.heavyList().filter { mentioned($0.signature) }, by: { $0.signature.lowercased() }).values.compactMap { $0.max { $0.peak < $1.peak } }.sorted { $0.peak > $1.peak }
     var lines: [String] = []
     // Only when macOS itself says memory is under pressure; a busy Mac is often low on truly free
     // memory, and a note on every command would teach agents to ignore it.
     // At most once every 5 minutes, so it stays a signal and doesn't become noise.
-    let warned = Governor.stateDir.appendingPathComponent("hook-warned")
-    let lastWarned = (try? FileManager.default.attributesOfItem(atPath: warned.path)[.modificationDate] as? Date) ?? .distantPast
-    if status.pressure != .normal, Date().timeIntervalSince(lastWarned) > 300 {
-        FileManager.default.createFile(atPath: warned.path, contents: nil)
+    let warned = FastPath.stateDir + "/hook-warned"
+    if status.pressure != .normal, FastPath.now() - (FastPath.modified(warned) ?? 0) > 300 {
+        FastPath.touch(warned)
         lines.append("Memory is tight on this Mac: \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Avoid starting new heavy processes; finish or stop running ones first.")
     }
     for p in heavy.prefix(3) {
@@ -52,7 +57,7 @@ func shellQuote(_ w: String) -> String {
 
 /// Where this program really is. The first argument can't be trusted: typed as plain `headroom` it is just
 /// the name, which once pointed the hourly disk job at a file that didn't exist.
-let myPath = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+var myPath: String { (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path }
 
 func printJSON<T: Encodable>(_ v: T) {
     let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]; enc.dateEncodingStrategy = .iso8601
@@ -169,7 +174,7 @@ case "hook":
     if note?.contains("Disk is nearly full") == true { said.append("disk") }
     // Sessions working on Headroom itself are marked, so building Headroom doesn't skew its own numbers.
     let dev = ((input?["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" }) ?? false
-    Measure.append("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
+    FastPath.appendLog("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
                                   "said": said, "used_run": command.contains("headroom run"), "dev": dev])
 
 case "disk":

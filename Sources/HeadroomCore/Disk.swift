@@ -74,12 +74,11 @@ public enum Disk {
 
     /// Free and total bytes on the volume that holds the home folder.
     public static func space() -> (free: UInt64, total: UInt64) {
-        var s = statfs()
-        guard statfs(NSHomeDirectory(), &s) == 0 else { return (0, 0) }
-        let total = UInt64(s.f_blocks) * UInt64(s.f_bsize)
+        let (free, total) = FastPath.disk()
         // Tests only: pretend this much is free, to prove the nearly-full warning without filling a disk.
-        if !Governor.isRealApp, let mb = ProcessInfo.processInfo.environment["HEADROOM_TEST_DISK_FREE_MB"].flatMap({ UInt64($0) }) { return (mb << 20, total) }
-        return (UInt64(s.f_bavail) * UInt64(s.f_bsize), total)
+        // Never more than the disk holds: "used" is total minus free, and a bigger "free" made that subtraction crash.
+        if !Governor.isRealApp, let mb = ProcessInfo.processInfo.environment["HEADROOM_TEST_DISK_FREE_MB"].flatMap({ UInt64($0) }) { return (min(mb << 20, total), total) }
+        return (free, total)
     }
 
     /// Only one disk job at a time. Returns nil if another is running.
@@ -496,10 +495,9 @@ public enum Disk {
     public static func hookNote() -> String? {
         let (free, total) = space()
         guard total > 0, free < max(10 << 30, total / 20) else { return nil }
-        let warned = Governor.stateDir.appendingPathComponent("disk-warned")
-        let last = (try? FileManager.default.attributesOfItem(atPath: warned.path)[.modificationDate] as? Date) ?? .distantPast
-        guard Date().timeIntervalSince(last) > 1800 else { return nil }
-        FileManager.default.createFile(atPath: warned.path, contents: nil)
+        let warned = FastPath.stateDir + "/disk-warned"
+        guard FastPath.now() - (FastPath.modified(warned) ?? 0) > 1800 else { return nil }
+        FastPath.touch(warned)
         return "Disk is nearly full on this Mac: \(formatBytes(free)) free of \(formatBytes(total)). Avoid new installs, builds and big copies. Run `headroom disk share` to store identical files once, and tell the user that finished worktrees can be removed in the Claude app under Settings > System > Storage."
     }
 

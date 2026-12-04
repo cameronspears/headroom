@@ -42,7 +42,6 @@ public final class Profiles {
     private func entry(_ signature: String) -> Entry? {
         entries[signature] ?? byLowercase[signature.lowercased()].flatMap { entries[$0] }
     }
-    private var changed: Set<String> = []
     private let file = Governor.stateDir.appendingPathComponent("profiles.json")
     private let lockFile = Governor.stateDir.appendingPathComponent("profiles.lock")
 
@@ -54,13 +53,35 @@ public final class Profiles {
     static let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
 
     private static func read(_ url: URL) -> [String: Entry] {
-        var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+        var all = decode(url)
         // Fragments of command lines learned as job names before names were checked (`-n`, half a `node -e` script).
         all = all.filter { Governor.isJobName($0.key) }
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
         // Core counts above what this Mac has came from a counting bug (up to 72 billion). Forget them.
         for (k, e) in all where (e.cores ?? 0) > cores { all[k]?.cores = nil }
         return all
+    }
+
+    /// Read by hand: JSONDecoder took 3 ms for 344 kinds of job, most of the hook's time on every agent command.
+    /// The file format is unchanged, and JSONEncoder still writes it.
+    private static func decode(_ url: URL) -> [String: Entry] {
+        guard let data = try? Data(contentsOf: url),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]] else { return [:] }
+        func u64(_ v: Any?) -> UInt64? { (v as? NSNumber).map { $0.doubleValue < 0 ? 0 : $0.uint64Value } }
+        var out = [String: Entry](minimumCapacity: root.count)
+        for (k, d) in root {
+            guard let peak = u64(d["peak"]), let runs = (d["runs"] as? NSNumber)?.intValue else { continue }
+            var speed: [String: Speed]?
+            if let sp = d["speed"] as? [String: [String: Any]] {
+                speed = sp.compactMapValues { v in
+                    guard let s = (v["seconds"] as? NSNumber)?.doubleValue, let r = (v["runs"] as? NSNumber)?.intValue else { return nil }
+                    return Speed(seconds: s, runs: r)
+                }
+            }
+            out[k] = Entry(peak: peak, runs: runs, setAside: u64(d["setAside"]), cores: (d["cores"] as? NSNumber)?.doubleValue,
+                           seconds: (d["seconds"] as? NSNumber)?.doubleValue, speed: speed)
+        }
+        return out
     }
 
     public func peak(_ signature: String) -> UInt64? { entry(signature)?.peak }
@@ -84,50 +105,60 @@ public final class Profiles {
     @discardableResult
     public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0,
                        command: String? = nil, folder: String? = nil) -> Bool {
-        let old = entries[signature]
         // More cores than this Mac has is a counting error, never a measurement: one wrapped counter taught "72 billion".
         let cores = cores.flatMap { $0 <= Self.cores ? $0 : nil }
         if peak >= Governor.heavyBytes {
             appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited, command: command, folder: folder)
         }
-        // A run 8x bigger than a known job ever was waits for a second like it before it counts. A test reading
-        // /dev/zero logged weft at 98.3 GB against 35 MB normally, and every weft run then waited behind it.
-        // Replayed over 7,896 recorded heavy runs, this changed no other estimate.
-        if var e = old, e.runs >= 2, e.setAside == nil, peak > 8 * e.peak {
-            e.setAside = peak; e.runs += 1
-            entries[signature] = e; changed.insert(signature)
-            return false
+        let isNew = entries[signature] == nil
+        change(signature) { e in
+            // A run 8x bigger than a known job ever was waits for a second like it before it counts. A test reading
+            // /dev/zero logged weft at 98.3 GB against 35 MB normally, and every weft run then waited behind it.
+            // Replayed over 7,896 recorded heavy runs, this changed no other estimate.
+            if var old = e, old.runs >= 2, old.setAside == nil, peak > 8 * old.peak {
+                old.setAside = peak; old.runs += 1
+                e = old
+                return
+            }
+            let n = Double(min(e?.runs ?? 0, 9))
+            func avg(_ a: Double?, _ b: Double?) -> Double? {
+                guard let b else { return a }
+                return a.map { ($0 * n + b) / (n + 1) } ?? b
+            }
+            // Like a peak meter: a bigger run raises the estimate at once, and each smaller run lowers it by a tenth
+            // of the gap. One rare 1.2 GB `git` repack among 100,000 git runs had made every git command "heavy".
+            let learned = e.map { max(peak, $0.peak - ($0.peak - min(peak, $0.peak)) / 10) } ?? peak
+            e = Entry(peak: learned, runs: (e?.runs ?? 0) + 1,
+                      cores: avg(e?.cores, cores), seconds: avg(e?.seconds, seconds > 0 ? seconds : nil), speed: e?.speed)
         }
-        let n = Double(min(old?.runs ?? 0, 9))
-        func avg(_ a: Double?, _ b: Double?) -> Double? {
-            guard let b else { return a }
-            return a.map { ($0 * n + b) / (n + 1) } ?? b
-        }
-        // Like a peak meter: a bigger run raises the estimate at once, and each smaller run lowers it by a tenth
-        // of the gap. One rare 1.2 GB `git` repack among 100,000 git runs had made every git command "heavy".
-        let learned = old.map { max(peak, $0.peak - ($0.peak - min(peak, $0.peak)) / 10) } ?? peak
-        entries[signature] = Entry(peak: learned, runs: (old?.runs ?? 0) + 1,
-                                   cores: avg(old?.cores, cores), seconds: avg(old?.seconds, seconds > 0 ? seconds : nil),
-                                   speed: old?.speed)
-        changed.insert(signature)
-        return old == nil
+        return isNew && entries[signature]?.setAside == nil
     }
 
     /// Records how long one job took while `concurrency` jobs of its kind ran side by side.
     public func recordSpeed(_ signature: String, concurrency: Int, seconds: Double) {
-        guard concurrency > 0, seconds > 0, var e = entries[signature] else { return }
-        var speed = e.speed ?? [:]
-        let key = String(concurrency)
-        if let old = speed[key] {
-            let n = Double(min(old.runs, 9))
-            speed[key] = Speed(seconds: (old.seconds * n + seconds) / (n + 1), runs: old.runs + 1)
-        } else {
-            speed[key] = Speed(seconds: seconds, runs: 1)
+        guard concurrency > 0, seconds > 0, entries[signature] != nil else { return }
+        change(signature) { e in
+            guard var entry = e else { return }
+            var speed = entry.speed ?? [:]
+            let key = String(concurrency)
+            if let old = speed[key] {
+                let n = Double(min(old.runs, 9))
+                speed[key] = Speed(seconds: (old.seconds * n + seconds) / (n + 1), runs: old.runs + 1)
+            } else {
+                speed[key] = Speed(seconds: seconds, runs: 1)
+            }
+            entry.speed = speed
+            e = entry
         }
-        e.speed = speed
-        entries[signature] = e
-        changed.insert(signature)
     }
+
+    /// Applies a change now, and again at save time to whatever is on disk then. Saving this process's copy of an
+    /// entry instead overwrote what others had learned since: the watcher recording a size wiped a batch's speeds.
+    private func change(_ signature: String, _ apply: @escaping (inout Entry?) -> Void) {
+        apply(&entries[signature])
+        pending.append((signature, apply))
+    }
+    private var pending: [(String, (inout Entry?) -> Void)] = []
 
     /// History lines are written off the caller's thread: reading a repo's state takes git a moment, and the
     /// watcher's tick must not wait on it (a late tick sees crowd copies too old to hold).
@@ -148,28 +179,57 @@ public final class Profiles {
             guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
             data.append(0x0A)
             let url = Governor.stateDir.appendingPathComponent("history.jsonl")
-            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
-            else { try? data.write(to: url) }
+            Measure.appendBytes(data, to: url)
         }
     }
 
     private var savedAt = Date.distantPast
-    public func flush() { savedAt = .distantPast; saveIfNeeded(); historyQueue.sync {} }
+    /// Saves now, waiting up to 2 seconds for another writer.
+    public func flush() { savedAt = .distantPast; saveIfNeeded(wait: 2); historyQueue.sync {} }
 
-    /// Writes only what this process changed, merged into whatever others wrote, under a lock.
-    /// Then adopts everyone else's learning too.
-    public func saveIfNeeded() {
-        guard !changed.isEmpty, Date().timeIntervalSince(savedAt) > 10 else { return }
-        let fd = open(lockFile.path, O_CREAT | O_RDWR, 0o644)
+    /// Replays what this process learned onto whatever others wrote, under a lock, then adopts everyone's learning.
+    /// Never waits for the lock unless asked: the watcher saves from its tick, and a batch stopped with Ctrl-Z while
+    /// holding the lock had stopped every tick, so no waiting copy was let go.
+    public func saveIfNeeded(wait: Double = 0) {
+        guard !pending.isEmpty, Date().timeIntervalSince(savedAt) > 10 else { return }
+        let fd = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return }
-        flock(fd, LOCK_EX)
-        defer { flock(fd, LOCK_UN); close(fd) }
+        defer { close(fd) }
+        let deadline = Date().addingTimeInterval(wait)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard Date() < deadline else { return }
+            usleep(20_000)
+        }
+        defer { flock(fd, LOCK_UN) }
         var merged = Self.read(file).filter { Self.keep($0.value) }
-        for key in changed { merged[key] = entries[key] }
-        try? JSONEncoder().encode(merged).write(to: file, options: .atomic)
+        for (key, apply) in pending { apply(&merged[key]) }
+        guard (try? JSONEncoder().encode(merged).write(to: file, options: .atomic)) != nil else { return }
         entries = merged
-        changed.removeAll()
+        pending.removeAll()
         savedAt = Date()
+        writeHeavyList()
+    }
+
+    /// Kinds of job big enough for the hook to mention, worked out once per save instead of on every agent command.
+    static let heavyListFile = "heavy.tsv"
+    public static let hookBytes: UInt64 = 500 << 20
+    private func writeHeavyList() {
+        let lines = entries.filter { $0.value.peak >= Self.hookBytes && Governor.isJobName($0.key) && !Governor.isGenericName($0.key) }
+            .map { "\($0.value.peak)\t\($0.key)\n" }.sorted().joined()
+        try? Data(lines.utf8).write(to: Governor.stateDir.appendingPathComponent(Self.heavyListFile), options: .atomic)
+    }
+
+    /// The hook's list: name and peak of every kind of job worth a warning. Built from the full record if it's missing.
+    public static func heavyList() -> [(signature: String, peak: UInt64)] {
+        guard let text = FastPath.read(FastPath.stateDir + "/" + heavyListFile) else {
+            let p = Profiles()
+            p.writeHeavyList()
+            return p.all.filter { $0.peak >= hookBytes && Governor.isJobName($0.signature) && !Governor.isGenericName($0.signature) }.map { ($0.signature, $0.peak) }
+        }
+        return text.split(separator: "\n").compactMap { line in
+            guard let tab = line.firstIndex(of: "\t"), let peak = UInt64(line[..<tab]) else { return nil }
+            return (String(line[line.index(after: tab)...]), peak)
+        }
     }
 
     public var all: [(signature: String, peak: UInt64, runs: Int, cores: Double?, seconds: Double?)] {
