@@ -53,35 +53,13 @@ public final class Profiles {
     static let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
 
     private static func read(_ url: URL) -> [String: Entry] {
-        var all = decode(url)
+        var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
         // Fragments of command lines learned as job names before names were checked (`-n`, half a `node -e` script).
         all = all.filter { Governor.isJobName($0.key) }
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
         // Core counts above what this Mac has came from a counting bug (up to 72 billion). Forget them.
         for (k, e) in all where (e.cores ?? 0) > cores { all[k]?.cores = nil }
         return all
-    }
-
-    /// Read by hand: JSONDecoder took 3 ms for 344 kinds of job, most of the hook's time on every agent command.
-    /// The file format is unchanged, and JSONEncoder still writes it.
-    private static func decode(_ url: URL) -> [String: Entry] {
-        guard let data = try? Data(contentsOf: url),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String: Any]] else { return [:] }
-        func u64(_ v: Any?) -> UInt64? { (v as? NSNumber).map { $0.doubleValue < 0 ? 0 : $0.uint64Value } }
-        var out = [String: Entry](minimumCapacity: root.count)
-        for (k, d) in root {
-            guard let peak = u64(d["peak"]), let runs = (d["runs"] as? NSNumber)?.intValue else { continue }
-            var speed: [String: Speed]?
-            if let sp = d["speed"] as? [String: [String: Any]] {
-                speed = sp.compactMapValues { v in
-                    guard let s = (v["seconds"] as? NSNumber)?.doubleValue, let r = (v["runs"] as? NSNumber)?.intValue else { return nil }
-                    return Speed(seconds: s, runs: r)
-                }
-            }
-            out[k] = Entry(peak: peak, runs: runs, setAside: u64(d["setAside"]), cores: (d["cores"] as? NSNumber)?.doubleValue,
-                           seconds: (d["seconds"] as? NSNumber)?.doubleValue, speed: speed)
-        }
-        return out
     }
 
     public func peak(_ signature: String) -> UInt64? { entry(signature)?.peak }
