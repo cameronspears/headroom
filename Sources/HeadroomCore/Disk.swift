@@ -97,6 +97,8 @@ public enum Disk {
         let ino: UInt64
         let dev: Int32
         let mtime: timespec
+        /// Changes with any write or change of permissions, flags or attributes, even one that puts mtime back.
+        let ctime: timespec
         let repo: Int
     }
 
@@ -108,7 +110,10 @@ public enum Disk {
         var entries: [Entry] = []
         var repos: [RepoUse] = []
         var unreadable: [String] = []
-        let cutoff = time(nil) - Int(cfg.quietHours * 3600)
+        // Clamped: a huge or broken value in a hand-edited disk.json crashed the conversion.
+        let quiet = cfg.quietHours.isFinite ? min(max(cfg.quietHours, 1), 24 * 365) : 24
+        let cutoff = time(nil) - Int(quiet * 3600)
+        let me = geteuid()
         var seen = 0
         for root in cfg.roots {
             guard access(root, R_OK) == 0 else { unreadable.append(root); continue }
@@ -141,13 +146,17 @@ public enum Disk {
                 if owner >= 0 { repos[owner].bytes += UInt64(st.st_blocks) * 512 }
                 if strncmp(name, tempPrefix, tempPrefix.utf8.count) == 0 {
                     // A temp file from a run that was cut short. Ours, never a person's: safe to remove once stale.
-                    if st.st_mtimespec.tv_sec < time(nil) - 3600 { unlink(e.pointee.fts_path) }
+                    // Judged by change time, which the clone sets when it's made (mtime is copied from the old file).
+                    if st.st_ctimespec.tv_sec < time(nil) - 3600 { unlink(e.pointee.fts_path) }
                     continue
                 }
-                guard st.st_size >= cfg.minBytes, st.st_nlink == 1, st.st_mtimespec.tv_sec < cutoff,
-                      st.st_flags & UInt32(UF_COMPRESSED) == 0 else { continue }
+                // Only your own files: a clone can't keep another owner (root, after `sudo npm i`), so it would quietly
+                // become yours. And never a locked or append-only file: its flags carried over to the temp copy and
+                // made it impossible to remove.
+                guard st.st_size >= cfg.minBytes, st.st_nlink == 1, st.st_mtimespec.tv_sec < cutoff, st.st_uid == me,
+                      st.st_flags & UInt32(UF_COMPRESSED | UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) == 0 else { continue }
                 entries.append(Entry(path: String(cString: e.pointee.fts_path), size: st.st_size, ino: st.st_ino,
-                                     dev: st.st_dev, mtime: st.st_mtimespec, repo: owner))
+                                     dev: st.st_dev, mtime: st.st_mtimespec, ctime: st.st_ctimespec, repo: owner))
             }
         }
         state.repos = repos
@@ -213,7 +222,9 @@ public enum Disk {
 
     /// Replaces `dst` with a clone of `src`, keeping dst's own dates, permissions and attributes.
     /// Does nothing unless every byte matches and dst hasn't changed since it was scanned.
-    static func replaceWithClone(src: String, dst: Entry) -> Swap {
+    static func replaceWithClone(src: String, dst: Entry, open: OpenFiles = OpenFiles()) -> Swap {
+        // A file with an access list: it carried over to the temp copy too, and a "deny delete" entry stranded it.
+        if let acl = acl_get_link_np(dst.path, ACL_TYPE_EXTENDED) { acl_free(UnsafeMutableRawPointer(acl)); return .failed }
         tempCount += 1
         let tmp = (dst.path as NSString).deletingLastPathComponent + "/\(tempPrefix)\(getpid())-\(tempCount)"
         guard clonefile(src, tmp, UInt32(CLONE_NOFOLLOW)) == 0 else { return .failed }
@@ -230,13 +241,61 @@ public enum Disk {
             while i < got { let n = String(cString: Array(names[i...])); removexattr(tmp, n, XATTR_NOFOLLOW); i += n.utf8.count + 1 }
         }
         guard copyfile(dst.path, tmp, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) == 0 else { return .failed }
-        // Last look: if anyone touched dst while we worked, leave it exactly as it is.
+        // Last look: if anyone touched dst while we worked, leave it exactly as it is. Change time too: a write that
+        // puts mtime back (`touch -r`, `rsync -t`), or a chmod after the metadata was copied, leaves mtime alone.
         var now = stat()
         guard lstat(dst.path, &now) == 0, now.st_ino == dst.ino, now.st_size == dst.size, now.st_nlink == 1,
-              now.st_mtimespec.tv_sec == dst.mtime.tv_sec, now.st_mtimespec.tv_nsec == dst.mtime.tv_nsec else { return .changed }
+              now.st_mtimespec.tv_sec == dst.mtime.tv_sec, now.st_mtimespec.tv_nsec == dst.mtime.tv_nsec,
+              now.st_ctimespec.tv_sec == dst.ctime.tv_sec, now.st_ctimespec.tv_nsec == dst.ctime.tv_nsec else { return .changed }
+        // Its creation date too: copying metadata leaves the clone with src's.
+        var list = attrlist(bitmapcount: u_short(ATTR_BIT_MAP_COUNT), reserved: 0, commonattr: attrgroup_t(ATTR_CMN_CRTIME),
+                            volattr: 0, dirattr: 0, fileattr: 0, forkattr: 0)
+        var born = now.st_birthtimespec
+        guard setattrlist(tmp, &list, &born, MemoryLayout<timespec>.size, UInt32(FSOPT_NOFOLLOW)) == 0 else { return .failed }
+        // Never swap a file some program has open: it would go on writing to the old copy, and those writes would vanish.
+        guard !open.contains(dev: dst.dev, ino: dst.ino) else { return .changed }
         guard rename(tmp, dst.path) == 0 else { return .failed }
         keepTemp = true
         return .shared
+    }
+
+    /// Files that programs have open, by disk and file number: one look at every process, repeated when over a second
+    /// old. Asking the kernel about each file instead took 35 ms a file. Processes of other users can't be seen, and
+    /// can't write your repos either.
+    final class OpenFiles {
+        private struct ID: Hashable { let dev: Int32; let ino: UInt64 }
+        private var ids: Set<ID> = []
+        private var at = 0.0
+
+        func contains(dev: Int32, ino: UInt64) -> Bool {
+            if FastPath.now() - at > 1 { refresh() }
+            return ids.contains(ID(dev: dev, ino: ino))
+        }
+
+        private func refresh() {
+            var out = Set<ID>()
+            let count = proc_listallpids(nil, 0)
+            var pids = [Int32](repeating: 0, count: Int(max(0, count)) + 64)
+            let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<Int32>.size))
+            let fdSize = MemoryLayout<proc_fdinfo>.stride
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+            for pid in pids.prefix(Int(max(0, got))) where pid > 0 {
+                var bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * fdSize))
+                if bytes > 0, Int(bytes) >= fds.count * fdSize {   // more than fit: ask again with room for all
+                    fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fds.count * 8)
+                    bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * fdSize))
+                }
+                guard bytes > 0 else { continue }
+                for fd in fds.prefix(Int(bytes) / fdSize) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+                    var v = vnode_fdinfo()
+                    let size = Int32(MemoryLayout<vnode_fdinfo>.size)
+                    guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEINFO, &v, size) == size else { continue }
+                    out.insert(ID(dev: Int32(bitPattern: UInt32(truncatingIfNeeded: v.pvi.vi_stat.vst_dev)), ino: v.pvi.vi_stat.vst_ino))
+                }
+            }
+            ids = out
+            at = FastPath.now()
+        }
     }
 
     public struct ShareResult {
@@ -275,6 +334,7 @@ public enum Disk {
         }
 
         var res = ShareResult()
+        let openFiles = OpenFiles()
         var sharedBytes: UInt64 = 0, sharedFiles = 0
         var repoShared = [UInt64](repeating: 0, count: st.repos.count)
         func count(_ files: [Entry], except keep: Int = 1) {
@@ -301,7 +361,7 @@ public enum Disk {
                         res.candidates += 1
                         res.couldShare += UInt64(dst.size)
                         guard apply else { continue }
-                        switch replaceWithClone(src: src.path, dst: dst) {
+                        switch replaceWithClone(src: src.path, dst: dst, open: openFiles) {
                         case .shared:
                             res.newlyShared += 1
                             // It was one of `group.count` files sharing blocks; only the last to leave frees them. Count it shared now.
@@ -314,9 +374,9 @@ public enum Disk {
                 }
             }
         }
-        if apply || !FileManager.default.fileExists(atPath: hashesURL.path) {
-            try? fresh.map { "\($0.key)\t\($0.value)" }.joined(separator: "\n").write(to: hashesURL, atomically: true, encoding: .utf8)
-        }
+        // Dry runs keep what they read too (merged with what's known), so a second dry run doesn't read every file again.
+        if !apply { for (k, v) in known where fresh[k] == nil { fresh[k] = v } }
+        try? fresh.map { "\($0.key)\t\($0.value)" }.joined(separator: "\n").write(to: hashesURL, atomically: true, encoding: .utf8)
         for i in st.repos.indices { st.repos[i].shared = repoShared[i] }
         st.repos = st.repos.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
         st.sharedBytes = sharedBytes; st.sharedFiles = sharedFiles
@@ -362,6 +422,15 @@ public enum Disk {
         return p.terminationStatus == 0
     }
 
+    /// A worktree's own git folder: `.git` is a file there, naming it.
+    static func gitDir(_ tree: String) -> String? {
+        if isDir(tree + "/.git") { return tree + "/.git" }
+        guard let text = FastPath.read(tree + "/.git"), text.hasPrefix("gitdir: ") else { return nil }
+        let path = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let full = path.hasPrefix("/") ? path : tree + "/" + path
+        return isDir(full) ? full : nil
+    }
+
     static func isDir(_ p: String) -> Bool { var st = stat(); return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR }
 
     static func lockfile(in dir: String) -> (name: String, data: Data)? {
@@ -385,10 +454,21 @@ public enum Disk {
                 let donor = ([repo] + trees.filter { $0 != tree }).first { d in
                     isDir(d + "/node_modules") && lockfile(in: d).map { $0.name == want.name && $0.data == want.data } == true
                 }
-                guard let donor, ignores(tree, "node_modules") else { continue }   // never add files git would show as new
-                // Clone under a private name first, so a half-made folder is never seen as node_modules.
-                let tmp = "\(tree)/\(tempPrefix)modules-\(getpid())"
-                guard clonefile(donor + "/node_modules", tmp, 0) == 0 else { continue }
+                // Never add files git would show as new. Asked as a folder: asked as a file, git said `node_modules/`
+                // (GitHub's own Node template) didn't cover it, and adopting never ran for most repos.
+                guard let donor, ignores(tree, "node_modules/") else { continue }
+                // Clone under a private name first, so a half-made folder is never seen as node_modules. Inside the
+                // worktree's git folder, where git never shows it, and clear of anything a cut-short run left there.
+                guard let gitDir = gitDir(tree) else { continue }
+                let prefix = "\(tempPrefix)modules-"
+                for old in (try? FileManager.default.contentsOfDirectory(atPath: gitDir)) ?? [] where old.hasPrefix(prefix) {
+                    try? FileManager.default.removeItem(atPath: "\(gitDir)/\(old)")
+                }
+                let tmp = "\(gitDir)/\(prefix)\(getpid())"
+                guard clonefile(donor + "/node_modules", tmp, 0) == 0 else {
+                    try? FileManager.default.removeItem(atPath: tmp)   // a clone that failed partway (a full disk) leaves part of itself
+                    continue
+                }
                 if rename(tmp, tree + "/node_modules") == 0 {
                     adopted += 1
                     log("new worktree \((tree as NSString).lastPathComponent) in \((repo as NSString).lastPathComponent) shares node_modules with \(donor == repo ? "the main checkout" : (donor as NSString).lastPathComponent).")
@@ -418,15 +498,10 @@ public enum Disk {
         for cmd in gentle + (nearlyFull ? deep : []) {
             let tool = String(cmd.split(separator: " ")[0])
             // A login shell, so tools set up in the shell profile (nvm's npm, uv, bun) are found.
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lic", "command -v \(tool) >/dev/null 2>&1 || exit 127; \(cmd)"]
-            p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { continue }
-            let deadline = Date().addingTimeInterval(600)
-            while p.isRunning, Date() < deadline { usleep(200_000) }
-            if p.isRunning { p.terminate(); continue }
-            if p.terminationStatus != 127 { ran.append(tool); progress?("Ran `\(cmd)`.") }
+            // In its own process group, so a tool that runs past 10 minutes is stopped with everything it started
+            // (stopping only the shell left brew or npm running on their own).
+            guard let status = runGroup(["/bin/zsh", "-lic", "command -v \(tool) >/dev/null 2>&1 || exit 127; \(cmd)"], limit: 600) else { continue }
+            if status != 127 { ran.append(tool); progress?("Ran `\(cmd)`.") }
         }
         let after = space().free
         let freed = after > before ? after - before : 0
@@ -434,6 +509,37 @@ public enum Disk {
         Measure.append("disk.jsonl", ["kind": "trim", "tools": ran, "deep": nearlyFull, "freed_mb": Int(freed >> 20)])
         log("trimmed package caches (\(ran.joined(separator: ", "))), freeing about \(formatBytes(freed)).")
         return freed
+    }
+
+    /// Runs a command in its own process group with no input or output. Its exit status, or nil if it couldn't start
+    /// or ran past `limit` seconds (then it and everything it started are stopped).
+    static func runGroup(_ argv: [String], limit: Double) -> Int32? {
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        for fd: Int32 in [0, 1, 2] { posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0) }
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&attr, 0)
+        let cargs = argv.map { strdup($0) } + [nil]
+        defer { cargs.forEach { free($0) } }
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, argv[0], &actions, &attr, cargs, environ) == 0 else { return nil }
+        let deadline = Date().addingTimeInterval(limit)
+        var status: Int32 = 0
+        while waitpid(pid, &status, WNOHANG) == 0 {
+            if Date() > deadline {
+                kill(-pid, SIGTERM)
+                for _ in 0..<50 where waitpid(pid, &status, WNOHANG) == 0 { usleep(100_000) }
+                kill(-pid, SIGKILL)
+                waitpid(pid, &status, 0)
+                return nil
+            }
+            usleep(200_000)
+        }
+        return status & 0x7F == 0 ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
     }
 
     // MARK: - The hourly keeper
@@ -471,7 +577,12 @@ public enum Disk {
         try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
         try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0).write(to: plist)
         launchctl("bootout", "gui/\(getuid())/\(label)")
-        launchctl("bootstrap", "gui/\(getuid())", plist.path)
+        // Right after a bootout launchd often refuses for a moment; it used to fail quietly and say disk care was on.
+        for attempt in 0..<25 {
+            if launchctl("bootstrap", "gui/\(getuid())", plist.path) == 0 { return }
+            if attempt < 24 { usleep(200_000) }
+        }
+        throw NSError(domain: "Headroom", code: 2, userInfo: [NSLocalizedDescriptionKey: "launchd would not start the disk job. Try again in a moment."])
     }
 
     public static func uninstall() {
@@ -514,7 +625,7 @@ public enum Disk {
             let m = Int(Date().timeIntervalSince(d) / 60)
             return m < 1 ? "just now" : m < 120 ? "\(m) min ago" : m < 2880 ? "\(m / 60) h ago" : "\(m / 1440) days ago"
         }
-        var out = ["\(formatBytes(free)) free of \(formatBytes(total))  ·  \(total > 0 ? Int(Double(total - free) / Double(total) * 100) : 0)% full", ""]
+        var out = ["\(formatBytes(free)) free of \(formatBytes(total))  ·  \(total > 0 ? Int(Double(total - min(free, total)) / Double(total) * 100) : 0)% full", ""]
         if s.lastShare == nil {
             out.append("Nothing shared yet. Run `headroom disk share`.")
         } else {
