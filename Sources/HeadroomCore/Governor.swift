@@ -26,6 +26,9 @@ public final class Governor {
         public internal(set) var crowd: String?
         /// An agent started by another agent or a script (like `claude -p`). Held only at birth, never mid-task.
         public internal(set) var isAgent: Bool
+        /// It has become its own program: its kind differs from its parent's. A copy just forked from a shell still
+        /// carries the shell's name, and nothing learned about the shell says anything about what it will turn into.
+        public internal(set) var hatched = false
         public internal(set) var footprint: UInt64 = 0
         public internal(set) var peak: UInt64 = 0
         /// This job plus everything it started.
@@ -229,11 +232,11 @@ public final class Governor {
             var job: Job
             if let old = jobs[lite.pid], old.started == lite.started {
                 job = old
-                (job.name, job.signature, job.isAgent) = (lite.name, lite.signature, lite.isAgent)
+                (job.name, job.signature, job.isAgent, job.hatched) = (lite.name, lite.signature, lite.isAgent, lite.hatched)
                 job.crowd = job.crowd ?? lite.crowd.map { burst($0, lite.started) }
             } else {
                 job = Job(pid: lite.pid, ppid: lite.ppid, started: lite.started, name: lite.name, signature: lite.signature,
-                          crowd: lite.crowd.map { burst($0, lite.started) }, isAgent: lite.isAgent)
+                          crowd: lite.crowd.map { burst($0, lite.started) }, isAgent: lite.isAgent, hatched: lite.hatched)
                 // Only a newborn can be held. Anything older when first seen (say, when Headroom starts) has
                 // already begun its work, and holding it would be freezing it mid-task.
                 job.seen = now.timeIntervalSince1970 - lite.started > 1
@@ -342,9 +345,13 @@ public final class Governor {
     /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
     /// (running and settled, or finished). Then the larger of what this kind of job needed in the last hour
     /// and what it has needed before, so a small recent run can't make a big program look small. Nil if nothing is known.
-    func cost(_ crowd: String, _ signature: String, now: Date) -> Int64? {
+    func cost(_ crowd: String, _ signature: String, hatched: Bool = true, now: Date) -> Int64? {
         let live = jobs.values.filter { $0.crowd == crowd && $0.state == .running && settled($0, now: now) }.map(\.treePeak).max()
         if let seen = [live, crowdPeaks[crowd]?.peak].compactMap({ $0 }).max() { return Int64(seen) * 6 / 5 }
+        // A copy that still looks like its parent (just forked from a script, not yet its own program) can't use what's
+        // known about that name: the script's own short forks (`$(seq 16)`) finish at 0 MB, and on that word 11 copies
+        // of a 55 MB job were let in at once (610 MB against a 315 MB limit).
+        guard hatched else { return nil }
         let recent = recentPeak(signature, now: now)
         return [recent, profiles.peak(signature)].compactMap { $0 }.max().map { Int64($0) * 6 / 5 }
     }
@@ -384,10 +391,27 @@ public final class Governor {
         if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
         else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) }
         var costs: [String: Int64?] = [:]
+        // Remembered per kind of job within a group, not per group. A group is whatever one parent started in a burst,
+        // and the estimate depends on the kind: kept per group, one unknown `sleep` in the burst made 24 known-tiny
+        // copies beside it count as unknown too, and they waited.
+        func costOf(_ j: Job) -> Int64? {
+            let key = j.crowd! + "\u{0}" + j.signature + (j.hatched ? "" : "\u{0}")
+            if let c = costs[key] { return c }
+            // A program with a tiny record of its own is counted at that size, whatever else is in its group: a 1 MB
+            // `tail` started beside a 300 MB server was counted at 360 MB, and so was every small tool around it.
+            // Only once it has become its own program, and at its real size, not zero (24 tools of 25 MB counted as
+            // nothing overshot the proof's limit by 235 MB).
+            var own: Int64?
+            if j.hatched, let recent = recentPeak(j.signature, now: now) {
+                let size = Int64(max(recent, profiles.peak(j.signature) ?? 0)) * 6 / 5
+                if size < Self.tinyBytes { own = size }
+            }
+            let c = own ?? cost(j.crowd!, j.signature, hatched: j.hatched, now: now)
+            costs[key] = c
+            return c
+        }
         func need(_ j: Job) -> Int64 {
-            let c = costs[j.crowd!] ?? cost(j.crowd!, j.signature, now: now)
-            costs[j.crowd!] = c
-            return max(0, (c ?? Self.unknownCost) - Int64(j.tree))
+            return max(0, (costOf(j) ?? Self.unknownCost) - Int64(j.tree))
         }
         for j in crowdJobs where j.seen && j.state == .running {
             room -= max(need(j), Int64(max(0, j.treeGrowthPerSec) * 2))
@@ -414,7 +438,7 @@ public final class Governor {
             let alone = !othersRunning(j)
             // Only on the word of copies that have finished: a running copy that looks settled at 9 MB may be about
             // to load 50, and trusting it let a whole swarm through at once (1,313 MB against a 315 MB limit).
-            let tiny = recentPeak(j.signature, now: now) != nil && (costs[j.crowd!] ?? nil).map { $0 < Self.tinyBytes } ?? false
+            let tiny = recentPeak(j.signature, now: now) != nil && costOf(j).map { $0 < Self.tinyBytes } ?? false
             let fits = !braking && (n <= room || tiny)
             // A copy with nothing else in its group goes even without room, so every group moves. Not one known to need
             // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
@@ -526,7 +550,7 @@ public final class Governor {
 
     // MARK: - Who counts as agent work
 
-    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: Int32?; let isAgent: Bool }
+    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: Int32?; let isAgent: Bool; let hatched: Bool }
 
     /// Processes started by an AI agent: anything below an agent in the process tree (including agents
     /// that scripts start, like 48 copies of `claude -p`), plus jobs that were disowned (parent gone) but
@@ -591,7 +615,8 @@ public final class Governor {
             let d = details(pid, i), ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
             // The parent (tick() adds which burst). A disowned job has lost its parent, so the shell's group stands in.
             let crowd: Int32? = ppid > 1 ? (isSession(ppid) ? nil : ppid) : pgid != pid && pgid > 1 ? -pgid : nil
-            return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent)
+            let hatched = info[ppid].map { details(ppid, $0).signature != d.signature } ?? false
+            return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent, hatched: hatched)
         }
         for (pid, i) in info where pid != me {
             let ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
