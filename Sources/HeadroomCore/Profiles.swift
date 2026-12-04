@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -50,11 +51,12 @@ public final class Profiles {
         byLowercase = Self.index(entries)
     }
 
+    static let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+
     private static func read(_ url: URL) -> [String: Entry] {
         var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
         // Core counts above what this Mac has came from a counting bug (up to 72 billion). Forget them.
-        let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
         for (k, e) in all where (e.cores ?? 0) > cores { all[k]?.cores = nil }
         return all
     }
@@ -78,9 +80,14 @@ public final class Profiles {
     /// Records one finished job. A run cut short only nudges the size down a tenth of the way, so it can't
     /// teach "this job is small", and one freak run doesn't mark a program heavy forever. Returns true the first time a kind of job is learned.
     @discardableResult
-    public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0) -> Bool {
+    public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0,
+                       command: String? = nil, folder: String? = nil) -> Bool {
         let old = entries[signature]
-        if peak >= Governor.heavyBytes { appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited) }
+        // More cores than this Mac has is a counting error, never a measurement: one wrapped counter taught "72 billion".
+        let cores = cores.flatMap { $0 <= Self.cores ? $0 : nil }
+        if peak >= Governor.heavyBytes {
+            appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited, command: command, folder: folder)
+        }
         // A run 8x bigger than a known job ever was waits for a second like it before it counts. A test reading
         // /dev/zero logged weft at 98.3 GB against 35 MB normally, and every weft run then waited behind it.
         // Replayed over 7,896 recorded heavy runs, this changed no other estimate.
@@ -120,18 +127,32 @@ public final class Profiles {
         changed.insert(signature)
     }
 
-    private func appendHistory(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double) {
-        let line: [String: Any] = ["at": Date().timeIntervalSince1970, "job": signature, "peak": peak,
-                                   "cores": cores ?? 0, "ran": seconds, "waited": waited]
-        guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
-        data.append(0x0A)
-        let url = Governor.stateDir.appendingPathComponent("history.jsonl")
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
-        else { try? data.write(to: url) }
+    /// History lines are written off the caller's thread: reading a repo's state takes git a moment, and the
+    /// watcher's tick must not wait on it (a late tick sees crowd copies too old to hold).
+    private let historyQueue = DispatchQueue(label: "headroom.history", qos: .background)
+
+    private func appendHistory(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double,
+                               command: String?, folder: String?) {
+        let at = Date().timeIntervalSince1970
+        historyQueue.async {
+            var line: [String: Any] = ["at": at, "job": signature, "peak": peak, "cores": cores ?? 0, "ran": seconds, "waited": waited]
+            // Which command, on which exact code: two lines with the same "cmd" and "code" did the same work twice.
+            // The command is stored as a hash, so a token on a command line never lands in this file.
+            if let command { line["cmd"] = CodeVersion.hash(command) }
+            if let folder {
+                line["dir"] = folder
+                if let code = CodeVersion.of(folder) { line["code"] = code }
+            }
+            guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
+            data.append(0x0A)
+            let url = Governor.stateDir.appendingPathComponent("history.jsonl")
+            if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(data); try? h.close() }
+            else { try? data.write(to: url) }
+        }
     }
 
     private var savedAt = Date.distantPast
-    public func flush() { savedAt = .distantPast; saveIfNeeded() }
+    public func flush() { savedAt = .distantPast; saveIfNeeded(); historyQueue.sync {} }
 
     /// Writes only what this process changed, merged into whatever others wrote, under a lock.
     /// Then adopts everyone else's learning too.
@@ -151,5 +172,46 @@ public final class Profiles {
 
     public var all: [(signature: String, peak: UInt64, runs: Int, cores: Double?, seconds: Double?)] {
         entries.map { ($0.key, $0.value.peak, $0.value.runs, $0.value.cores, $0.value.seconds) }.sorted { $0.peak > $1.peak }
+    }
+}
+
+/// The exact code a job ran on, as one short key: the commit, plus every uncommitted change and new file.
+/// The same code in two worktrees gets the same key, so work repeated across agents shows up as a repeat.
+/// Only reads: git is told not to refresh its index, so it never takes a lock another agent's git is waiting on.
+enum CodeVersion {
+    static func hash(_ s: String) -> String { hash(Data(s.utf8)) }
+    static func hash(_ d: Data) -> String { SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined() }
+
+    /// Plumbing only: `git diff` rewrites the index when a file was edited and changed back, even with
+    /// GIT_OPTIONAL_LOCKS=0. A changed file counts only if its content differs from the commit's.
+    static let script = """
+        cd "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && git rev-parse HEAD || exit 1
+        git diff-index --name-only HEAD | while IFS= read -r f; do
+          if [ -e "$f" ]; then h=$(git hash-object -- "$f"); else h=deleted; fi
+          [ "$h" = "$(git rev-parse -q --verify "HEAD:$f" 2>/dev/null)" ] || printf '%s %s\\n' "$h" "$f"
+        done
+        u=$(git ls-files -o --exclude-standard); [ -n "$u" ] || exit 0
+        printf '%s\\n' "$u"; printf '%s\\n' "$u" | git hash-object --stdin-paths
+        """
+
+    /// Nil outside a git repo, or if git takes more than 10 seconds (a huge untracked build folder).
+    static func of(_ folder: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script]
+        p.currentDirectoryURL = URL(fileURLWithPath: folder)
+        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"]) { $1 }
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        p.qualityOfService = .background
+        guard (try? p.run()) != nil else { return nil }
+        let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timer)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        timer.cancel()
+        return p.terminationStatus == 0 && !data.isEmpty ? hash(data) : nil
     }
 }

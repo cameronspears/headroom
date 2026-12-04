@@ -53,6 +53,9 @@ public final class Governor {
         var frozen: [Int32: TimeInterval] = [:]
         var cpuNanos: UInt64 = 0
         var sampledAt: Date = .distantPast
+        /// Its command line and folder, kept while it lives: once it's gone they can't be read.
+        var args: [String] = []
+        var folder: String?
         public var id: Int32 { pid }
     }
 
@@ -117,6 +120,8 @@ public final class Governor {
         let isProofJob: Bool
         /// A `headroom run` batch: what it starts was admitted before it started.
         let isRunner: Bool
+        /// Its working folder: which repo, and so which code, it ran on.
+        let folder: String?
     }
     private var cache: [Int32: (key: Key, details: Details)] = [:]
     private var lastInfo: [Int32: proc_bsdinfo] = [:]
@@ -233,10 +238,12 @@ public final class Governor {
             if let old = jobs[lite.pid], old.started == lite.started {
                 job = old
                 (job.name, job.signature, job.isAgent, job.hatched) = (lite.name, lite.signature, lite.isAgent, lite.hatched)
+                (job.args, job.folder) = (lite.args, lite.folder)
                 job.crowd = job.crowd ?? lite.crowd.map { burst($0, lite.started) }
             } else {
                 job = Job(pid: lite.pid, ppid: lite.ppid, started: lite.started, name: lite.name, signature: lite.signature,
                           crowd: lite.crowd.map { burst($0, lite.started) }, isAgent: lite.isAgent, hatched: lite.hatched)
+                (job.args, job.folder) = (lite.args, lite.folder)
                 // Only a newborn can be held. Anything older when first seen (say, when Headroom starts) has
                 // already begun its work, and holding it would be freezing it mid-task.
                 job.seen = now.timeIntervalSince1970 - lite.started > 1
@@ -297,7 +304,7 @@ public final class Governor {
             if old.peak >= Profiles.worthLearning, old.growthPerSec < Self.growing {
                 let cores = old.runSeconds > 0.5 ? Double(old.cpuNanos) / 1e9 / old.runSeconds : nil
                 if profiles.record(old.signature, peak: old.peak, cores: cores, seconds: old.runSeconds,
-                                   waited: old.waitSeconds), old.peak >= Self.heavyBytes {
+                                   waited: old.waitSeconds, command: old.args.joined(separator: " "), folder: old.folder), old.peak >= Self.heavyBytes {
                     log("Learned: \(old.name) needs about \(formatBytes(old.peak))")
                 }
             }
@@ -550,7 +557,7 @@ public final class Governor {
 
     // MARK: - Who counts as agent work
 
-    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: Int32?; let isAgent: Bool; let hatched: Bool }
+    struct Lite { let pid: Int32; let ppid: Int32; let started: TimeInterval; let name: String; let signature: String; let crowd: Int32?; let isAgent: Bool; let hatched: Bool; var args: [String] = []; var folder: String? = nil }
 
     /// Processes started by an AI agent: anything below an agent in the process tree (including agents
     /// that scripts start, like 48 copies of `claude -p`), plus jobs that were disowned (parent gone) but
@@ -616,7 +623,8 @@ public final class Governor {
             // The parent (tick() adds which burst). A disowned job has lost its parent, so the shell's group stands in.
             let crowd: Int32? = ppid > 1 ? (isSession(ppid) ? nil : ppid) : pgid != pid && pgid > 1 ? -pgid : nil
             let hatched = info[ppid].map { details(ppid, $0).signature != d.signature } ?? false
-            return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent, hatched: hatched)
+            return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent,
+                        hatched: hatched, args: d.args, folder: d.folder)
         }
         for (pid, i) in info where pid != me {
             let ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
@@ -665,7 +673,8 @@ public final class Governor {
         let isApp = !agent && path.contains(".app/") && !Classify.devBundleMarkers.contains { path.contains($0) }
         let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args),
                             isApp: isApp, isProofJob: ([path] + args).contains { $0.contains("/headroom-proof.") },
-                            isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run")
+                            isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run",
+                            folder: Proc.workingDirectory(pid))
         if cache.count > 5000 { cache.removeAll() }
         cache[pid] = (key, value)
         return value

@@ -224,6 +224,19 @@ case "report":
         print(String(format: "%@ %d swap episodes over %.1f days: %.0f a day, %.1f GB written to disk a day.",
                      name, e.count, d, Double(e.count) / d, Double(mb) / 1024 / d))
     }
+    // Work done twice: the same command on the exact same code. A stored result would have made the repeat free.
+    let history = (try? String(contentsOf: Governor.stateDir.appendingPathComponent("history.jsonl"), encoding: .utf8)) ?? ""
+    let keyed = history.split(separator: "\n").compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+        .filter { $0["cmd"] != nil && $0["code"] != nil }
+    if !keyed.isEmpty {
+        var seen = Set<String>(), repeats = 0, secs = 0.0
+        for r in keyed {
+            let key = "\(r["cmd"]!) \(r["code"]!)"
+            if !seen.insert(key).inserted { repeats += 1; secs += r["ran"] as? Double ?? 0 }
+        }
+        print("Repeats: \(repeats) of \(keyed.count) heavy jobs ran a command already run on the exact same code,"
+              + " \(Runner.duration(secs)) of work a stored result could have skipped.")
+    }
     guard !all.isEmpty else { print("No measurements yet. Headroom records each stretch of swapping and who was using memory."); exit(0) }
     if !before.isEmpty { line("Before crowd holding:", before) }
     guard !after.isEmpty else { print("After crowd holding: no swap episodes recorded yet."); exit(0) }

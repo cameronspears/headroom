@@ -33,6 +33,8 @@ Early, and honest about it. Every claim below has a passing check (see [proof](#
 
 **Whether that solved it is being measured.** Headroom records every stretch of swapping and how much memory belonged to agent work, Claude sessions, the Claude app and everything else when it began. The rules were set before the new data came in. After 7 days: solved if agent work was under 25% of memory when swapping began, swap written per day fell by at least 75%, and the safety net never paused a quick task by mistake. That last rule has already been decided: the safety net paused quick tasks 13 times in its first day, so it was removed. `headroom report` shows the numbers and the verdict.
 
+**Next: work done twice.** The Mac's chip sat 94% idle over 3 days while jobs queued for memory, so the fastest job is one that doesn't run. Agents ran the TypeScript checker 2,235 times, often on worktrees with identical code. Headroom now records which exact code each heavy job ran on (the commit plus every uncommitted change, read without touching git's index), and `headroom report` counts the repeats. If repeats are common, the next step is replaying a stored result instead of running the job again, the way [Bazel's shared cache](https://bazel.build/remote/caching) does.
+
 ## Install
 
 You need macOS 14 or later and Apple's command line tools (`xcode-select --install`).
@@ -114,7 +116,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom clean` | Stop every leftover |
 | `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `--timeout S` stops a job after S seconds, `-- cmd` runs one command |
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
-| `headroom report` | Whether crowd holding solved swapping: swap episodes before and after, who was using memory when each began, how long held copies waited, and the verdict |
+| `headroom report` | Work done twice: heavy jobs that ran the same command on the exact same code as an earlier one, in any worktree. Then whether crowd holding solved swapping: swap episodes before and after, who was using memory when each began, how long held copies waited, and the verdict |
 | `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |
 | `headroom disk` | Free disk space, what sharing saves, and the biggest repos. `share`, `adopt` and `trim` run one part now; `install` runs them on their own. See [Disk](#disk) |
 | `headroom govern` | Run the governor in a terminal instead of the app (`--watch` to only log, `--scope <pid>` for one process tree) |
