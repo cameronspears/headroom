@@ -309,7 +309,9 @@ case "bench-name":
 case "bench-tick":
     // CPU spent per watcher tick, ticking every 0.1 s like the app (back-to-back ticks hide the real cost).
     guard let gov = Governor() else { exit(1) }
+    gov.mode = .watch   // measures; never holds anything (it ran beside the real watcher, and exits without letting go)
     gov.tick()
+    FileHandle.standardError.write("watching \(gov.jobs.count) agent processes\n".data(using: .utf8)!)
     let n = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "300") ?? 300
     func cpu() -> Double { var t = timespec(); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return Double(t.tv_sec) * 1e3 + Double(t.tv_nsec) / 1e6 }
     var ms: [Double] = []

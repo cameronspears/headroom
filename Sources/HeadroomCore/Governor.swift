@@ -244,7 +244,7 @@ public final class Governor {
 
     /// One look at the system and one round of decisions. Call ~10 times a second; `headroom bench-tick` measures its cost.
     public func tick() {
-        status = MemoryStatus.read()
+        status = MemoryStatus.read(swapSize: false)
         let now = Date()
         episodes.tick(status, agentPids: Set(jobs.keys), held: jobs.values.filter { $0.state == .paused }.count, now: now)
         var next: [Int32: Job] = [:]
@@ -734,8 +734,9 @@ public final class Governor {
                             isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run",
                             folder: Proc.workingDirectory(pid))
         if cache.count > 5000 { cache.removeAll() }
-        // A path that couldn't be read (the process was mid-exec or exiting) is asked again next time, not kept as "".
-        if !path.isEmpty { cache[pid] = (key, value) }
+        // A path that couldn't be read while the process was starting (mid-exec) is asked again, not kept as "". One
+        // that can never be read (some processes refuse) is kept, or it would be read again on every look.
+        if !path.isEmpty || FastPath.now() - startTime(i) > 2 { cache[pid] = (key, value) }
         return value
     }
 

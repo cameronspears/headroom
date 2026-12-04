@@ -29,17 +29,28 @@ public struct MemoryStatus: Codable {
 
     public var headroomFraction: Double { Double(headroomBytes) / Double(totalBytes) }
 
-    public static func read() -> MemoryStatus {
-        let total: UInt64 = sysctlValue("hw.memsize") ?? 0
-        let level: Int32 = sysctlValue("kern.memorystatus_level") ?? 100
-        let rawPressure: Int32 = sysctlValue("kern.memorystatus_vm_pressure_level") ?? 1
-        let swap: xsw_usage = sysctlValue("vm.swapusage") ?? xsw_usage()
+    /// Read 10 times a second, so names are looked up once and nothing is allocated: looking each name up and
+    /// allocating its buffer was 30% of the watcher's time.
+    private static let total: UInt64 = sysctlValue("hw.memsize") ?? 0
+    private static let levelMIB = SysctlMIB("kern.memorystatus_level")
+    private static let pressureMIB = SysctlMIB("kern.memorystatus_vm_pressure_level")
+    private static let swapMIB = SysctlMIB("vm.swapusage")
+    /// Asked for once: each call adds a reference to the port that is never given back.
+    private static let host = mach_host_self()
+
+    /// `swapSize: false` skips how big the swap files are, the slowest question here (the kernel walks its swap
+    /// files): the watcher decides on swapping happening now, not on its total.
+    public static func read(swapSize: Bool = true) -> MemoryStatus {
+        let total = Self.total
+        let level: Int32 = levelMIB.read() ?? 100
+        let rawPressure: Int32 = pressureMIB.read() ?? 1
+        let swap: xsw_usage = swapSize ? swapMIB.read() ?? xsw_usage() : xsw_usage()
 
         var vm = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
         _ = withUnsafeMutablePointer(to: &vm) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
             }
         }
         let page = UInt64(vm_kernel_page_size)
@@ -63,6 +74,27 @@ func sysctlValue<T>(_ name: String) -> T? {
     defer { ptr.deallocate() }
     guard sysctlbyname(name, ptr, &size, nil, 0) == 0 else { return nil }
     return ptr.pointee
+}
+
+/// A sysctl looked up by name once, then read by number.
+struct SysctlMIB {
+    private var mib: [Int32] = []
+    init(_ name: String) {
+        var m = [Int32](repeating: 0, count: Int(CTL_MAXNAME))
+        var n = m.count
+        if sysctlnametomib(name, &m, &n) == 0 { mib = Array(m.prefix(n)) }
+    }
+    func read<T>() -> T? {
+        guard !mib.isEmpty else { return nil }
+        return mib.withUnsafeBufferPointer { m -> T? in
+            withUnsafeTemporaryAllocation(of: T.self, capacity: 1) { buf -> T? in
+                var size = MemoryLayout<T>.size
+                guard sysctl(UnsafeMutablePointer(mutating: m.baseAddress), u_int(m.count), buf.baseAddress, &size, nil, 0) == 0,
+                      size == MemoryLayout<T>.size else { return nil }
+                return buf[0]
+            }
+        }
+    }
 }
 
 /// One running process, with the facts we need to decide who it belongs to.
