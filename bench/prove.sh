@@ -349,7 +349,16 @@ fi
 
 # ---------------------------------------------------------------------------------------------
 if want 8; then
-echo "8. Hook"
+echo "8. Hook, and what headroom run says when a job can't run or hangs"
+# A missing program is named in headroom's own words; a hang is stopped at its limit, with nothing left behind.
+cd "$T" && out=$(echo 'no-such-tool-xyz 1' | "$H" run 2>&1); cd "$ROOT"
+echo "$out" | grep -q "didn't start: command not found" \
+    && pass "8b missing command: said so plainly instead of only 'exit 127'" || fail "8b missing command: $(echo "$out" | grep -a '\[1/1\]' | tail -1)"
+t0=$(now); cd "$T" && out=$("$H" run --timeout 2 -- "sh -c 'trap \"\" TERM; sleep 9876'" 2>&1); cd "$ROOT"; took=$(python3 -c "print(round($(now) - $t0))")
+left=$(pgrep -f "sleep 9876" | wc -l | tr -d ' '); pkill -f "sleep 9876"
+echo "$out" | grep -q "stopped after" && [ "$left" = 0 ] && [ "$took" -lt 15 ] \
+    && pass "8c hang: stopped ${took}s in, past its 2s limit, though it ignored the polite stop; nothing left running" \
+    || fail "8c hang: took ${took}s, $left left running"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
 python3 - "$T" <<'PY'

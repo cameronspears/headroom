@@ -79,7 +79,7 @@ headroom: [4/4] done in 3s, peak 411 MB
 headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/...
 ```
 
-Each job's output goes to its own log file. The exit code is 0 only if every job succeeded. `-j 4` caps the batch size, `-- command` runs a single command once there's room, and Ctrl-C stops the batch and everything its jobs started. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
+A job that runs 3 times longer than its kind usually takes (at least 2 minutes) is stopped, with everything it started, and the batch says so: a hung job can't keep an agent waiting forever. `--timeout 600` sets the limit yourself, and works on a Mac where GNU `timeout` doesn't exist. A command that can't start says "command not found" in Headroom's own output, not only in its log. Each job's output goes to its own log file. The exit code is 0 only if every job succeeded. `-j 4` caps the batch size, `-- command` runs a single command once there's room, and Ctrl-C stops the batch and everything its jobs started. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
 
 The first time it sees a kind of job, it runs 1 to learn its size and how many cores it uses, then lets in as many as fit. After that, it starts from the fastest batch size it has measured. Once per batch it tries one more or one fewer, if the batch is big enough to tell, so it keeps improving. `headroom learned` shows what it knows:
 
@@ -112,7 +112,7 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom leftovers` | Leftovers, and why each one counts as one |
 | `headroom stop <pid>` | Stop one leftover and everything it started |
 | `headroom clean` | Stop every leftover |
-| `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `-- cmd` runs one command |
+| `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `--timeout S` stops a job after S seconds, `-- cmd` runs one command |
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
 | `headroom report` | Whether crowd holding solved swapping: swap episodes before and after, who was using memory when each began, how long held copies waited, and the verdict |
 | `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |

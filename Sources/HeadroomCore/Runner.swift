@@ -20,11 +20,16 @@ public final class Runner {
         /// Most cores seen at once. On a busy Mac the average is squeezed by others; the peak shows what it wants.
         var maxCores: Double = 0
         var concurrencySum = 0, samples = 0, sampledAt = Date()
+        /// When it was told to stop for taking too long. It gets 5 seconds to tidy up, then it's killed.
+        var stoppedAt: Date?
+        var limit: Double?
     }
 
     let commands: [String]
     let signatures: [String]
     let maxParallel: Int?
+    /// Seconds a job may run before it's stopped. Nil: 3 times what this kind of job usually takes, if known.
+    let timeout: Double?
     let label: String
     /// The most common job type in the batch: what the plan and estimates are about.
     let mainSignature: String
@@ -48,7 +53,8 @@ public final class Runner {
     private let cores = ProcessInfo.processInfo.activeProcessorCount
     public static var stopRequested = false
 
-    public init(commands: [String], maxParallel: Int?, label: String?, say: @escaping (String) -> Void) {
+    public init(commands: [String], maxParallel: Int?, label: String?, timeout: Double? = nil, say: @escaping (String) -> Void) {
+        self.timeout = timeout
         self.commands = commands
         let profiles = Profiles()
         self.profiles = profiles
@@ -74,6 +80,7 @@ public final class Runner {
         while !pending.isEmpty || !running.isEmpty {
             if Runner.stopRequested { stopAll(); break }
             reap()
+            watchdog()
             sample()
             admit()
             writeStatus()
@@ -89,8 +96,10 @@ public final class Runner {
     private func plan() -> String {
         let sig = mainSignature
         let n = commands.count
+        let limitNote = timeout.map { " Each may run \(Runner.duration($0)) before it's stopped." }
+            ?? (limit(sig) == nil ? " No time limit yet: add --timeout <seconds> if it could hang." : "")
         guard let peak = profiles.peak(sig) else {
-            return "\(n) job\(n == 1 ? "" : "s") (\(sig)). First time: running 1 to learn how much memory it needs, then as many as fit."
+            return "\(n) job\(n == 1 ? "" : "s") (\(sig)). First time: running 1 to learn how much memory it needs, then as many as fit." + limitNote
         }
         var facts = [formatBytes(peak)]
         if let c = profiles.cores(sig) { facts.append(String(format: "%.1f cores", c)) }
@@ -102,7 +111,7 @@ public final class Runner {
         let k = min(fastest, fits, n)
         let why = fits < min(fastest, n) ? " (memory is tight)" : ""
         let eta = estimate(sig, remaining: n, k: k).map { ", about \(Runner.duration($0))" } ?? ""
-        return "\(n) jobs (\(sig)). Learned: \(facts.joined(separator: ", ")) each. Plan: \(k) at a time\(why)\(eta)."
+        return "\(n) jobs (\(sig)). Learned: \(facts.joined(separator: ", ")) each. Plan: \(k) at a time\(why)\(eta)." + limitNote
     }
 
     // MARK: - Starting jobs
@@ -211,12 +220,33 @@ public final class Runner {
             say("[\(idx + 1)/\(commands.count)] could not start: \(commands[idx])")
             return false
         }
-        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date())
+        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date(), limit: limit(signatures[idx]))
         say("[\(idx + 1)/\(commands.count)] started (\(running.count) running)")
         return true
     }
 
     // MARK: - Watching and learning
+
+    /// How long a job of this kind may run: --timeout, else 3 times its usual time and at least 2 minutes. Nil when
+    /// nothing is known: a first run can't be judged, and a render that really takes an hour mustn't be killed at 10 minutes.
+    func limit(_ sig: String) -> Double? {
+        timeout ?? profiles.seconds(sig).map { max(120, $0 * 3) }
+    }
+
+    /// Stops jobs that run far past their limit, with everything they started: SIGTERM, then SIGKILL 5 seconds later.
+    /// A benchmark once hung for 29 minutes (it takes 5) while the agent waited on it with nothing to tell it why.
+    private func watchdog() {
+        let now = Date()
+        for (pid, job) in running {
+            guard let limit = job.limit else { continue }
+            if let at = job.stoppedAt {
+                if now.timeIntervalSince(at) > 5 { kill(-pid, SIGKILL) }
+            } else if now.timeIntervalSince(job.started) > limit {
+                running[pid]?.stoppedAt = now
+                kill(-pid, SIGTERM)
+            }
+        }
+    }
 
     private func reap() {
         for (pid, job) in running {
@@ -229,7 +259,20 @@ public final class Runner {
             let code = exited ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
             let cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
                 + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
-            if code == 0 {
+            let logPath = logDir.appendingPathComponent("job-\(job.index + 1).log").path
+            if let limit = job.limit, job.stoppedAt != nil {
+                // The shell may go while what it started lives on: a program that ignores the stop signal outlived it
+                // in testing. Its group is still there, so finish it.
+                kill(-pid, SIGKILL)
+                failed += 1
+                let usual = profiles.seconds(job.signature).map { "; it usually takes \(Runner.duration($0))" } ?? ""
+                say("[\(job.index + 1)/\(commands.count)] stopped after \(Runner.duration(wall)): over its \(Runner.duration(limit)) limit\(usual). It may have hung. Log: \(logPath)")
+            } else if code == 127 || code == 126 {
+                failed += 1
+                // The shell's own words, so a missing program can't hide in a log nobody reads.
+                let last = (try? String(contentsOfFile: logPath, encoding: .utf8))?.split(separator: "\n").last.map(String.init) ?? ""
+                say("[\(job.index + 1)/\(commands.count)] didn't start: \(code == 127 ? "command not found" : "not allowed to run")\(last.isEmpty ? "" : " (\(last))"). Check the name; on a Mac, GNU tools like `timeout` aren't there (use --timeout).")
+            } else if code == 0 {
                 done += 1
                 let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall)
