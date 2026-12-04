@@ -27,8 +27,20 @@ enum LoginAgent {
         try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
         try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0).write(to: plist)
         launchctl("bootout", "gui/\(getuid())/\(label)")
-        launchctl("bootstrap", "gui/\(getuid())", plist.path)
+        // Right after a bootout, launchd often refuses with "Input/output error" while the old job winds down,
+        // and Headroom then said it was running when it wasn't. Try for up to 5 seconds.
+        for attempt in 0..<25 {
+            if launchctl("bootstrap", "gui/\(getuid())", plist.path) == 0 { return }
+            if attempt < 24 { usleep(200_000) }
+        }
+        throw NSError(domain: "Headroom", code: 1, userInfo: [NSLocalizedDescriptionKey: "launchd would not start Headroom. Try again in a moment."])
     }
+
+    /// This copy is launchd's, so it is restarted if it crashes.
+    static var startedByLaunchd: Bool { ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == label }
+
+    /// Asks launchd to start its own copy now. True if it agreed.
+    static func kickstart() -> Bool { launchctl("kickstart", "gui/\(getuid())/\(label)") == 0 }
 
     /// Stops the running copy (which releases any waiting jobs as it exits) and removes the agent.
     static func uninstall() {

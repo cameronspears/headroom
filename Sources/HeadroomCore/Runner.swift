@@ -54,7 +54,12 @@ public final class Runner {
     private var bigWaitSince: Date?
     private let started = Date()
     private let cores = ProcessInfo.processInfo.activeProcessorCount
-    public static var stopRequested = false
+    /// Why the batch was told to stop (a signal number), if it was.
+    private var stopSignal: Int32?
+    /// One kqueue wakes the loop the moment a job exits or a stop signal arrives. Polling every 0.25 s left each
+    /// slot idle up to a quarter second per job: 40 jobs of 0.05 s took 1.6 s instead of 0.3.
+    private let kq = kqueue()
+    static let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
 
     public init(commands: [String], maxParallel: Int?, label: String?, timeout: Double? = nil, expect: String? = nil, say: @escaping (String) -> Void) {
         self.timeout = timeout
@@ -80,21 +85,38 @@ public final class Runner {
     // MARK: - The loop
 
     public func run() -> Result {
+        // Signals arrive as kqueue events instead of handlers, so nothing runs inside a signal handler and the loop
+        // notices at once. SIGHUP too: a closed terminal used to kill the batch and leave its jobs running unseen.
+        var changes = Self.stopSignals.map { sig -> kevent in
+            signal(sig, SIG_IGN)
+            return kevent(ident: UInt(sig), filter: Int16(EVFILT_SIGNAL), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
+        }
+        _ = kevent(kq, &changes, Int32(changes.count), nil, 0, nil)
+        defer { close(kq); for sig in Self.stopSignals { signal(sig, SIG_DFL) } }
         say(plan())
+        var lastSample = Date.distantPast, lastStatus = Date.distantPast
         while !pending.isEmpty || !running.isEmpty {
-            if Runner.stopRequested { stopAll(); break }
+            if stopSignal != nil { stopAll(); break }
             reap()
             watchdog()
-            sample()
-            admit()
-            writeStatus()
-            usleep(250_000)
+            // Sampling reads every process, so at most 10 times a second however fast jobs come and go.
+            if Date().timeIntervalSince(lastSample) >= 0.1 { sample(); lastSample = Date() }
+            if admit() || Date().timeIntervalSince(lastStatus) >= 1 { writeStatus(); lastStatus = Date() }
+            nap(seconds: 0.25)
         }
         profiles.flush()
         try? FileManager.default.removeItem(at: statusFile)
         let total = Date().timeIntervalSince(started)
         say("finished \(done) of \(commands.count) in \(Runner.duration(total)), \(failed) failed. Logs: \(logDir.path)")
         return Result(total: commands.count, failed: failed + pending.count, seconds: total, logDir: logDir)
+    }
+
+    /// Sleeps until a job exits, a stop signal comes, or the time is up (memory may have freed for the next job).
+    private func nap(seconds: Double) {
+        var events = Array(repeating: kevent(), count: 16)
+        var timeout = timespec(tv_sec: 0, tv_nsec: Int(seconds * 1e9))
+        let n = kevent(kq, nil, 0, &events, 16, &timeout)
+        for e in events.prefix(Int(max(0, n))) where e.filter == Int16(EVFILT_SIGNAL) { stopSignal = Int32(e.ident) }
     }
 
     private func plan() -> String {
@@ -120,12 +142,14 @@ public final class Runner {
 
     // MARK: - Starting jobs
 
-    private func admit() {
+    /// Starts what fits. True if it started anything.
+    @discardableResult
+    private func admit() -> Bool {
         let status = MemoryStatus.read()
         let now = Date()
         if let last = lastSwapouts, status.swapouts > last + 64 { brakeUntil = now.addingTimeInterval(3) }
         lastSwapouts = status.swapouts
-        guard now > brakeUntil else { return }
+        guard now > brakeUntil else { return false }
 
         // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
         // the cost onto them. Count what was squeezed since this wave began or a minute ago, whichever is later
@@ -135,12 +159,14 @@ public final class Runner {
         squeezeLog.removeAll { now.timeIntervalSince($0.at) > 60 }
         let base = squeezeLog.first?.bytes ?? status.squeezedBytes
         let squeezedSince = status.squeezedBytes > base ? status.squeezedBytes - base : 0
-        guard !pending.isEmpty else { return }
+        guard !pending.isEmpty else { return false }
         // One batch decides at a time, and publishes what it took before letting the next decide.
         // Without this, two batches starting together both see the same free memory and both take it.
         let lock = open(Governor.stateDir.appendingPathComponent("admission.lock").path, O_CREAT | O_RDWR, 0o644)
         flock(lock, LOCK_EX)
-        defer { writeStatus(); flock(lock, LOCK_UN); close(lock) }
+        var started = false
+        // What was taken is published before the next batch may decide.
+        defer { if started { writeStatus() }; flock(lock, LOCK_UN); close(lock) }
         var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
             - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
         while let idx = pending.first {
@@ -169,7 +195,9 @@ public final class Runner {
             guard launch(idx) else { pending.removeFirst(); failed += 1; continue }
             pending.removeFirst()
             room -= need
+            started = true
         }
+        return started
     }
 
     /// The batch size to aim for: the fastest one measured, or a guess from cores per job.
@@ -214,8 +242,14 @@ public final class Runner {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP)) // own group, so stopping it stops its children
+        // Own group, so stopping it stops its children. Stop signals back to normal: the batch ignores them (it hears
+        // them through its kqueue), and an ignored signal is inherited, so jobs would shrug off every polite stop.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF))
         posix_spawnattr_setpgroup(&attr, 0)
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for sig in Self.stopSignals { sigaddset(&defaults, sig) }
+        posix_spawnattr_setsigdefault(&attr, &defaults)
 
         var pid: pid_t = 0
         let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sh"), strdup("-c"), strdup(commands[idx]), nil]
@@ -225,6 +259,9 @@ public final class Runner {
             return false
         }
         running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date(), limit: limit(signatures[idx]))
+        // Wake the loop the moment it exits. If it already has, the next look reaps it anyway.
+        var exit = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: NOTE_EXIT, data: 0, udata: nil)
+        _ = kevent(kq, &exit, 1, nil, 0, nil)
         say("[\(idx + 1)/\(commands.count)] started (\(running.count) running)")
         return true
     }
@@ -290,6 +327,10 @@ public final class Runner {
                 say("[\(job.index + 1)/\(commands.count)] exited 0 but didn't write \(expect!): \(stale). Don't trust its results. Log: \(logPath)")
             } else if code == 0 {
                 done += 1
+                // Too quick to be sampled even once: the kernel's own record of its largest size is all there is.
+                // Without it a job that took 2 GB for a tenth of a second was learned as taking nothing.
+                var job = job
+                if job.samples == 0 { job.peak = max(job.peak, UInt64(max(0, usage.ru_maxrss))) }
                 let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall,
                                 command: commands[job.index], folder: FileManager.default.currentDirectoryPath)
@@ -357,11 +398,20 @@ public final class Runner {
         return (Double(remaining) / Double(k)).rounded(.up) * perJob
     }
 
+    /// Stops every running job and what it started: politely, then for good after 5 seconds. Jobs stopped or never
+    /// started count as failed, so an interrupted batch never exits 0 (it used to say "0 failed").
     private func stopAll() {
         say("stopping \(running.count) running job\(running.count == 1 ? "" : "s")")
+        failed += running.count
         for pid in running.keys { kill(-pid, SIGTERM) }
-        for pid in running.keys { var s: Int32 = 0; waitpid(pid, &s, 0) }
-        running.removeAll()
+        let deadline = Date().addingTimeInterval(5)
+        while !running.isEmpty {
+            for pid in running.keys { var s: Int32 = 0; if waitpid(pid, &s, WNOHANG) == pid { running[pid] = nil } }
+            if running.isEmpty { break }
+            // A job that ignores the polite stop (a trapped SIGTERM) can't hold the batch: kill it.
+            if Date() > deadline { for pid in running.keys { kill(-pid, SIGKILL) } }
+            nap(seconds: 0.05)
+        }
     }
 
     // MARK: - Status other batches and the app can see
@@ -402,17 +452,31 @@ public final class Runner {
     /// The same name the governor uses: the program, plus the script for interpreters. For a chain of steps, the
     /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
     /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
-    static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
+    public static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
         let steps = command.components(separatedBy: CharacterSet(charactersIn: "&|;\n")).compactMap { step -> String? in
-            let words = step.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'()")) }
-                .drop { ($0.contains("=") && !$0.hasPrefix("-")) || wrappers.contains($0) } // FOO=bar, nohup, time
-            guard let first = words.first, !setup.contains(first) else { return nil }
-            return Governor.signature(first, Array(words))
+            var words = step.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'()")) }[...]
+            // FOO=bar, and wrappers with their own flags and values: `nice -n 19 blender` is blender, not "-n".
+            var afterWrapper = false
+            while let w = words.first {
+                if wrappers.contains(w) { afterWrapper = true }
+                else if w.contains("=") && !w.hasPrefix("-") {}
+                else if afterWrapper, w.hasPrefix("-") || w == "{}" || (w.first!.isNumber && w.allSatisfy({ $0.isNumber || ".smhd".contains($0) })) {
+                    if wrapperValueFlags.contains(w) { words = words.dropFirst() } // sudo -u bob, xargs -I %
+                }
+                else { break }
+                words = words.dropFirst()
+            }
+            guard let first = words.first, !setup.contains(first), !first.hasPrefix("-") else { return nil }
+            let sig = Governor.signature(first, Array(words))
+            return Governor.isJobName(sig) ? sig : nil
         }
         return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
     }
-    private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", ""]
+    private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", "sudo", "command",
+                                                "xargs", "timeout", "gtimeout", "taskpolicy", "arch", "stdbuf", ""]
+    /// Wrapper flags that take the next word as their value.
+    private static let wrapperValueFlags: Set<String> = ["-u", "-g", "-n", "-P", "-I", "-L", "-s", "-o", "-J"]
     private static let setup: Set<String> = ["cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
                                              "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "["]
 

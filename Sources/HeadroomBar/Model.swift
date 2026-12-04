@@ -22,7 +22,12 @@ final class Model {
     /// Runs Headroom at login and restarts it within seconds if it ever crashes, so a paused job is
     /// never left frozen. Turning it off stops Headroom, which lets every waiting job go first.
     var launchAtLogin = LoginAgent.isInstalled {
-        didSet { if launchAtLogin { try? LoginAgent.install() } else { LoginAgent.uninstall() } }
+        didSet {
+            guard launchAtLogin else { LoginAgent.uninstall(); return }
+            // launchd's copy takes over (it waits for this one to go), so a crash from now on is restarted.
+            // A copy you opened yourself is never restarted by launchd.
+            if (try? LoginAgent.install()) != nil, !LoginAgent.startedByLaunchd { NSApp.terminate(nil) }
+        }
     }
     var popoverOpen = false { didSet { if popoverOpen { refresh() } } }
 
@@ -31,7 +36,6 @@ final class Model {
     private(set) var governor: Governor?
     var agentJobs: [Governor.Job] = []
     var batches: [Runner.Status] = []
-    var reasons: [Int32: String] = [:]
     /// On by default: crowds wait from birth instead of swapping. Off = watch only (decide and log).
     /// A new key, because the old "enforcing" choice was made about the old rules (pausing big jobs mid-run).
     /// The governor's mode is the one source of truth; this mirrors it for the UI and saves your choice.
@@ -46,7 +50,8 @@ final class Model {
     private var signalSources: [DispatchSourceSignal] = []
 
     private var pressureSource: DispatchSourceMemoryPressure?
-    private var lastCPU: [Int32: UInt64] = [:]
+    /// Each leftover's CPU time, and since when it has used almost none (under 0.2 s).
+    private var idleSince: [Int32: (cpu: UInt64, at: Date, started: Date)] = [:]
 
     init() {
         Model.shared = self
@@ -56,13 +61,14 @@ final class Model {
         source.setEventHandler { [weak self] in Task { @MainActor in self?.pressureRose() } }
         source.activate()
         pressureSource = source
-        // Test hook: lets us run the "memory is tight" path without root.
-        DistributedNotificationCenter.default().addObserver(forName: .init("dev.headroom.test-pressure"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.pressureRose(force: true) }
+        // Test hook: lets us run the "memory is tight" path without root. Only when asked for at launch: any app
+        // can post this notification, and it can stop leftovers.
+        if ProcessInfo.processInfo.environment["HEADROOM_TEST_PRESSURE"] != nil {
+            DistributedNotificationCenter.default().addObserver(forName: .init("dev.headroom.test-pressure"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.pressureRose(force: true) }
+            }
         }
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
+        Self.every(2) { [weak self] in self?.tick() }
         attachGovernor()
     }
 
@@ -72,9 +78,7 @@ final class Model {
         governor.mode = enforcing ? .enforce : .watch
         governor.keepOnTime()
         governor.onBirth { [weak self] in MainActor.assumeIsolated { self?.govern() } }
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.govern() }
-        }
+        Self.every(0.1) { [weak self] in self?.govern() }
         // Never leave a job frozen: let everything go on quit, logout, or kill.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { governor.resumeAll(reason: "Headroom quit") }
@@ -87,7 +91,13 @@ final class Model {
         }
     }
 
-    @ObservationIgnored private var lastEventCount = 0
+    /// A repeating timer that keeps firing while a menu is tracking, a window is resizing or the Quit dialog is open.
+    /// A plain timer stops in those modes, and the watcher stopped letting waiting copies in until the dialog closed.
+    private static func every(_ seconds: TimeInterval, _ body: @escaping @MainActor () -> Void) {
+        let t = Timer(timeInterval: seconds, repeats: true) { _ in MainActor.assumeIsolated { body() } }
+        RunLoop.main.add(t, forMode: .common)
+    }
+
     private func govern() {
         guard let governor else { return }
         governor.tick()
@@ -97,12 +107,6 @@ final class Model {
         struct Shape: Equatable { let pid: Int32; let state: Governor.State; let size: UInt64 }
         func shape(_ js: [Governor.Job]) -> [Shape] { js.map { Shape(pid: $0.pid, state: $0.state, size: $0.footprint >> 26) } }
         if shape(heavy) != shape(agentJobs) { agentJobs = heavy }
-        if governor.events.count != lastEventCount {
-            lastEventCount = governor.events.count
-            for e in governor.events.suffix(20) {
-                if let pid = agentJobs.first(where: { e.text.contains($0.name) && $0.state == .paused })?.pid { reasons[pid] = e.text }
-            }
-        }
     }
 
     @ObservationIgnored private var ticks = 0
@@ -133,19 +137,23 @@ final class Model {
 
     func refresh() {
         batches = Runner.activeBatches()
-        let previous = Dictionary(uniqueKeysWithValues: report.leftovers.flatMap(\.procs).map { ($0.pid, $0.cpuNanos) })
         let before = report.status.swapouts
         report = Report.take()
         swapping = report.status.swapouts > before + 64
-        lastCPU = previous
+        // Idle means under 0.2 s of CPU since a moment at least 10 minutes ago. Comparing with the last look instead
+        // judged a few seconds, or a few milliseconds when two looks came together, and busy dev servers looked idle.
+        let now = Date()
+        var next: [Int32: (cpu: UInt64, at: Date, started: Date)] = [:]
+        for p in report.leftovers.map(\.root.proc) {
+            if let old = idleSince[p.pid], old.started == p.started, p.cpuNanos &- old.cpu < 200_000_000 { next[p.pid] = old }
+            else { next[p.pid] = (p.cpuNanos, now, p.started) }
+        }
+        idleSince = next
     }
 
-    /// Leftovers that sat idle since the last look and are at least 10 minutes old. Safe to stop unasked.
+    /// Leftovers that have sat idle for 10 minutes. Safe to stop unasked.
     private var idleLeftovers: [Leftover] {
-        report.leftovers.filter { l in
-            guard Date().timeIntervalSince(l.root.proc.started) > 600, let before = lastCPU[l.id] else { return false }
-            return l.root.proc.cpuNanos &- before < 200_000_000
-        }
+        report.leftovers.filter { l in idleSince[l.id].map { Date().timeIntervalSince($0.at) >= 600 } ?? false }
     }
 
     private func pressureRose(force: Bool = false) {

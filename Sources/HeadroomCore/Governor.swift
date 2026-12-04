@@ -51,6 +51,10 @@ public final class Governor {
         var inCrowd = false
         /// What was stopped along with it (it and its children), so exactly those are resumed.
         var frozen: [Int32: TimeInterval] = [:]
+        /// It really was sent SIGSTOP, whatever the mode is now. Waking follows this, not the mode: switching to
+        /// watching first changed the mode, so the release that followed thought nothing had been stopped, and the
+        /// held copies stayed frozen with no record left to wake them.
+        var stopped = false
         var cpuNanos: UInt64 = 0
         var sampledAt: Date = .distantPast
         /// Its command line and folder, kept while it lives: once it's gone they can't be read.
@@ -292,7 +296,7 @@ public final class Governor {
             if letGo.contains(pid) { decisions[pid] = nil; continue }
             // A held job killed while paused leaves its children frozen, and nobody else will wake them: an orphaned
             // `git status` sat stopped for 15 minutes. Wake every child still alive.
-            if old.state == .paused, mode == .enforce {
+            if old.stopped {
                 for (c, t) in old.frozen where c != pid { if let i = Proc.bsdInfo(c), startTime(i) == t { kill(c, SIGCONT) } }
             }
             // A finished copy has shown its crowd's true size, if it was a real copy: a script's one-off fork with the
@@ -524,8 +528,8 @@ public final class Governor {
     public func resume(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .paused else { return }
         // Held and let go in the same round: it was never stopped, so there's nothing to wake.
-        if mode == .enforce, pendingStops.removeValue(forKey: pid) == nil { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
-        j.state = .running; j.pausedAt = nil; j.frozen = [:]
+        if pendingStops.removeValue(forKey: pid) == nil, j.stopped { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
+        j.state = .running; j.pausedAt = nil; j.frozen = [:]; j.stopped = false
         jobs[pid] = j
         if deciding { pausedChanged = true } else { savePaused() }
         log("\(mode == .watch ? "Would start" : "Started") \(j.name) — \(why)")
@@ -552,6 +556,7 @@ public final class Governor {
         for (pid, pids) in pendingStops {
             // Gone before it could be stopped: it's not waiting on anything, so stop counting it as held.
             guard kill(pid, SIGSTOP) == 0 else { jobs[pid]?.state = .running; jobs[pid]?.frozen = [:]; gone = true; continue }
+            jobs[pid]?.stopped = true
             for c in pids.dropFirst() { kill(c, SIGSTOP) }
         }
         pendingStops = [:]
@@ -559,7 +564,9 @@ public final class Governor {
     }
 
     private func savePaused() {
-        let list = mode == .watch ? [] : jobs.values.filter { $0.state == .paused }.flatMap { $0.frozen.map { [Double($0.key), $0.value] } }
+        // What is stopped, or about to be: written before the stop, so a watcher that dies at any moment strands nothing.
+        let list = jobs.values.filter { $0.state == .paused && ($0.stopped || pendingStops[$0.pid] != nil) }
+            .flatMap { $0.frozen.map { [Double($0.key), $0.value] } }
         try? JSONEncoder().encode(list).write(to: pausedFile, options: .atomic)
     }
 
@@ -722,9 +729,28 @@ public final class Governor {
         // judged by that last name every Python script was one kind of job, and each copy changed name as it started,
         // so what one wave of a crowd taught never applied to the next.
         let lower = exe.lowercased(), interp = lower.hasPrefix("python") ? "python" : lower
-        guard Self.interpreters.contains(interp),
-              let script = args.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return exe }
+        guard Self.interpreters.contains(interp) else { return exe }
+        // The script is the first word that isn't a flag or a flag's value. Code given inline (`node -e '…'`,
+        // `python -c '…'`) is one kind of job, not a name: 30 lines of JavaScript had become a job's name.
+        var rest = args.dropFirst()[...]
+        while let a = rest.first, a.hasPrefix("-") {
+            if inlineFlags.contains(a) { return interp + " " + a }
+            if a == "-m", rest.count > 1 { return interp + " " + rest.dropFirst().first! } // python -m pytest
+            rest = rest.dropFirst(valueFlags.contains(a) ? 2 : 1)
+        }
+        guard let script = rest.first else { return exe }
         return interp + " " + (script as NSString).lastPathComponent
+    }
+    /// Flags whose value is code to run, not a script file.
+    static let inlineFlags: Set<String> = ["-e", "-c", "-p", "--eval", "--print"]
+    /// Flags that take the next word as their value (node's `-r ts-node/register`, python's `-W ignore`).
+    static let valueFlags: Set<String> = ["-r", "--require", "--import", "--loader", "-W", "-X", "--inspect-port", "--title"]
+
+    /// A real kind of job, not a fragment of a command line. Flags (`-n` from `nice -n 19 blender`) and shell
+    /// punctuation got learned as job names, and the hook then warned about every `sed -n` that a 2.6 GB job was coming.
+    public static func isJobName(_ signature: String) -> Bool {
+        guard let first = signature.first, first != "-", signature.count <= 100 else { return false }
+        return !signature.contains { "\n;{}'\"`$<>|&,".contains($0) }
     }
 
     private func displayName(_ path: String, _ args: [String]) -> String {

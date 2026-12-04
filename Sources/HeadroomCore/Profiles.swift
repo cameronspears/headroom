@@ -55,6 +55,8 @@ public final class Profiles {
 
     private static func read(_ url: URL) -> [String: Entry] {
         var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+        // Fragments of command lines learned as job names before names were checked (`-n`, half a `node -e` script).
+        all = all.filter { Governor.isJobName($0.key) }
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks
         // Core counts above what this Mac has came from a counting bug (up to 72 billion). Forget them.
         for (k, e) in all where (e.cores ?? 0) > cores { all[k]?.cores = nil }

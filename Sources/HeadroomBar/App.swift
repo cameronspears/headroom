@@ -17,9 +17,18 @@ struct HeadroomApp: App {
         if args.contains("--uninstall") {
             LoginAgent.uninstall(); print("Headroom stopped and removed from login."); exit(0)
         }
-        // One copy only: a second governor would fight the first.
-        if !args.contains("--snapshot"), NSRunningApplication.runningApplications(withBundleIdentifier: "dev.headroom.app")
-            .contains(where: { $0.processIdentifier != getpid() }) { exit(0) }
+        if !args.contains("--snapshot") {
+            func another() -> Bool {
+                NSRunningApplication.runningApplications(withBundleIdentifier: "dev.headroom.app").contains { $0.processIdentifier != getpid() && !$0.isTerminated }
+            }
+            // One copy only: a second governor would fight the first. launchd's copy gives a copy that is handing
+            // over to it (below, or after turning on "Keep Headroom running") 5 seconds to go.
+            if LoginAgent.startedByLaunchd { for _ in 0..<50 where another() { usleep(100_000) } }
+            if another() { exit(0) }
+            // Opened by hand after a Quit: let launchd run Headroom instead, so a crash is restarted and no held job
+            // is left frozen. If launchd won't, this copy carries on.
+            if !LoginAgent.startedByLaunchd, LoginAgent.isInstalled, LoginAgent.kickstart() { exit(0) }
+        }
         snapshotIfAsked(model)
     }
 

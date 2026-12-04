@@ -45,6 +45,11 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
 
 extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
 
+/// One word for `sh -c`, exactly as given.
+func shellQuote(_ w: String) -> String {
+    w.allSatisfy({ $0.isLetter || $0.isNumber || "-_./=:,+@%".contains($0) }) && !w.isEmpty ? w : "'" + w.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
 /// Where this program really is. The first argument can't be trusted: typed as plain `headroom` it is just
 /// the name, which once pointed the hourly disk job at a file that didn't exist.
 let myPath = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
@@ -292,6 +297,10 @@ case "bench-report":
     let t1 = Date(); for _ in 0..<20 { _ = Proc.snapshot() }
     print(String(format: "  of which reading processes: %.2f ms", Date().timeIntervalSince(t1) * 50))
 
+case "bench-name":
+    // For the proof: the kind of job a batch command counts as.
+    print(Runner.signature(args.dropFirst().joined(separator: " ")))
+
 case "bench-tick":
     // CPU spent per watcher tick, ticking every 0.1 s like the app (back-to-back ticks hide the real cost).
     guard let gov = Governor() else { exit(1) }
@@ -317,7 +326,11 @@ case "run":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else { print("--timeout needs a number of seconds, like --timeout 600"); exit(2) }
             timeout = t
-        case "--": commands = [args[(i + 1)...].joined(separator: " ")]; i = args.count
+        case "--":
+            // One word is a shell command as written (`-- "make -j8 && make test"`). Several are a program and its
+            // arguments, kept exactly: joined bare, `-- printf '[%s]' "my file.blend"` split the file name in two.
+            let rest = Array(args[(i + 1)...])
+            commands = [rest.count == 1 ? rest[0] : rest.map(shellQuote).joined(separator: " ")]; i = args.count
         default: break
         }
         i += 1
@@ -331,8 +344,6 @@ case "run":
         print("usage: printf '%s\\n' 'cmd 1' 'cmd 2' | headroom run [-j N] [--timeout SECONDS] [--expect FILE] [--label NAME]\n       headroom run -- cmd args")
         exit(2)
     }
-    signal(SIGINT) { _ in Runner.stopRequested = true }
-    signal(SIGTERM) { _ in Runner.stopRequested = true }
     let runner = Runner(commands: commands, maxParallel: cap, label: label, timeout: timeout, expect: expect) { print("headroom: " + $0); fflush(stdout) }
     exit(runner.run().failed == 0 ? 0 : 1)
 
