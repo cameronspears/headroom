@@ -221,7 +221,10 @@ public final class Profiles {
 
     /// The hook's list: name and peak of every kind of job worth a warning. Built from the full record if it's missing.
     public static func heavyList() -> [(signature: String, peak: UInt64)] {
-        guard let text = FastPath.read(FastPath.stateDir + "/" + heavyListFile) else {
+        // Rebuilt when missing, or older than the full record (written by an older Headroom, or edited by hand).
+        let list = FastPath.stateDir + "/" + heavyListFile
+        let fresh = (FastPath.modified(list) ?? 0) >= (FastPath.modified(FastPath.stateDir + "/profiles.json") ?? 0)
+        guard fresh, let text = FastPath.read(list) else {
             let p = Profiles()
             p.writeHeavyList()
             return p.all.filter { $0.peak >= hookBytes && Governor.isJobName($0.signature) && !Governor.isGenericName($0.signature) }.map { ($0.signature, $0.peak) }

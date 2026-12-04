@@ -19,7 +19,7 @@ public enum FastPath {
 
     public static func modified(_ path: String) -> Double? {
         var st = stat()
-        return stat(path, &st) == 0 ? Double(st.st_mtimespec.tv_sec) : nil
+        return stat(path, &st) == 0 ? Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9 : nil
     }
 
     public static func touch(_ path: String) {

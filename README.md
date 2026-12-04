@@ -81,7 +81,7 @@ headroom: [4/4] done in 3s, peak 411 MB
 headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/...
 ```
 
-A job that runs 3 times longer than its kind usually takes (at least 2 minutes) is stopped, with everything it started, and the batch says so: a hung job can't keep an agent waiting forever. `--timeout 600` sets the limit yourself, and works on a Mac where GNU `timeout` doesn't exist. A command that can't start says "command not found" in Headroom's own output, not only in its log. `--expect results.json` fails a job that exits 0 without writing that file, so an old results file can't pass for a fresh one. Each job's output goes to its own log file. The exit code is 0 only if every job succeeded. `-j 4` caps the batch size, `-- command` runs a single command once there's room, and Ctrl-C stops the batch and everything its jobs started. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
+A job that runs 3 times longer than its kind usually takes (at least 2 minutes) is stopped, with everything it started, and the batch says so: a hung job can't keep an agent waiting forever. `--timeout 600` sets the limit yourself, and works on a Mac where GNU `timeout` doesn't exist. A command that can't start says "command not found" in Headroom's own output, not only in its log. `--expect results.json` fails a job that exits 0 without writing that file, so an old results file can't pass for a fresh one. Each job's output goes to its own log file. The exit code is 0 only if every job succeeded, so a stopped batch never looks like a success. `-j 4` caps the batch size, `-- command` runs a single command once there's room (`-- "make && make test"` as one shell line, or `-- program arg1 arg2` with each argument kept exactly), and Ctrl-C or closing the terminal stops the batch and everything its jobs started. A finished job's slot is refilled the moment it exits: 200 tiny jobs take about 0.1 s. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
 
 The first time it sees a kind of job, it runs 1 to learn its size and how many cores it uses, then lets in as many as fit. After that, it starts from the fastest batch size it has measured. Once per batch it tries one more or one fewer, if the batch is big enough to tell, so it keeps improving. `headroom learned` shows what it knows:
 
@@ -146,7 +146,8 @@ It runs as its own short job at the lowest priority, apart from the memory watch
 What it will never do:
 
 - **Delete a worktree, a branch or a file of yours.** Finished worktrees are removed in the Claude app, under Settings > System > Storage.
-- **Replace a file without comparing every byte first,** or one that changed while it worked.
+- **Replace a file without comparing every byte first,** or one that changed while it worked (its size, dates or permissions), or one a program has open.
+- **Touch a file you don't own,** or one that is locked or has an access list.
 - **Touch `.git`,** files changed in the last 24 hours, hard links, files under 64 KB, or anything outside the folders it watches.
 
 `bench/prove-disk.sh` checks each of these on throwaway files.
@@ -169,7 +170,7 @@ Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `S
 
 **What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`, and the subcommand for `git`, since a 2 MB `git status` and a 1.2 GB repack aren't the same job). Its size estimate works like a peak meter: a bigger run raises it at once, and each smaller run lowers it a tenth of the way. A run cut short can't teach it a job is small, and one rare 1.2 GB `git` repack no longer marks every git command as heavy. Jobs under 32 MB aren't saved to disk. The watcher still remembers the last hour of them in memory, so a new crowd of small jobs isn't mistaken for big ones and held. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
 
-**What it costs.** One check takes about 1 ms of CPU, 10 times a second.
+**What it costs.** One check takes about half a millisecond of CPU, 10 times a second. The Claude Code hook adds about 3 ms to each command an agent runs, most of it the cost of starting any program.
 
 ## What it will never do
 

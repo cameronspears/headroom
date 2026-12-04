@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 struct HeadroomApp: App {
-    @State private var model = Model()
+    @State private var model: Model
 
     init() {
         let args = CommandLine.arguments
@@ -29,6 +29,10 @@ struct HeadroomApp: App {
             // is left frozen. If launchd won't, this copy carries on.
             if !LoginAgent.startedByLaunchd, LoginAgent.isInstalled, LoginAgent.kickstart() { exit(0) }
         }
+        // Made only now: `--install` and `--uninstall` used to build it first, and took the watcher's lock from the
+        // copy launchd had just started.
+        let model = Model()
+        _model = State(initialValue: model)
         snapshotIfAsked(model)
     }
 
