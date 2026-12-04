@@ -11,7 +11,8 @@
 # Headroom failed completely and ran everything at once, it would still fit in what macOS can free.
 # It refuses to start on a busy Mac, and a watchdog stops everything if 1 GB gets written to swap.
 #
-# Usage: bench/prove.sh            All checks. About 20 minutes, and it works your Mac hard while it runs.
+# Usage: KEEP=1 bench/prove.sh 6   Keeps the watcher logs and state folder afterwards, to see why a check failed.
+#        bench/prove.sh            All checks. About 20 minutes, and it works your Mac hard while it runs.
 #        bench/prove.sh 6 8        Only the sections named (1 = memory checks 1-3, 4, 5, 6 = crowd checks 6a-6f and 7, 8).
 #                                  Section 6 takes about 2 minutes and is safe on a busy Mac.
 set -u
@@ -30,7 +31,7 @@ cleanup() {
     [ -f "$T/samplers" ] && kill $(cat "$T/samplers") 2>/dev/null
     for g in "${GOVS[@]:-}"; do [ -n "$g" ] && kill -TERM "$g" 2>/dev/null; done
     pkill -CONT -f "$T/" 2>/dev/null; pkill -f "$T/" 2>/dev/null
-    rm -rf "$T"
+    if [ -n "${KEEP:-}" ]; then echo "Logs kept in $T"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT INT TERM
 finish() { [ -f "$T/aborted" ] && cat "$T/aborted"; }
@@ -235,9 +236,14 @@ echo "6. Crowds: many copies started at once"
 # Every check here gives the watcher a pretend memory limit (HEADROOM_TEST_BUDGET_MB) and uses copies a
 # few MB each, so it proves the same decisions a real 48-agent swarm gets without filling real memory.
 # Even if Headroom did nothing at all, a whole crowd stays under 40% of what's truly free.
-start_crowd() { # $1 = name, $2 = count, rest = command. All start at once under one parent; prints its pid.
+# A crowd waits for its watcher to say it's ready (up to 15 s), then a moment more. A fixed 1 s head start
+# wasn't enough on a busy Mac: the watcher first saw copies already over 1 s old, which by design it never holds.
+gov_ready() { local n=0; until grep -q "^Governing" "$T/gov-$1.log" 2>/dev/null || [ $n -ge 75 ]; do sleep 0.2; n=$((n + 1)); done; sleep 0.3; }
+start_crowd() { # $1 = name (its watcher's log name; "-free" for none), $2 = count, rest = command. All start at once under one parent; prints its pid.
     local name=$1 n=$2; shift 2
-    ( sleep 1; for i in $(seq "$n"); do "$@" >> "$T/done-$name" 2>&1 & done; wait ) > /dev/null 2>&1 & echo $!
+    ( case $name in *-free) sleep 1;; *) gov_ready "$name";; esac
+      now > "$T/start-$name"   # timings run from here, however long the watcher took to start
+      for i in $(seq "$n"); do "$@" >> "$T/done-$name" 2>&1 & done; wait ) > /dev/null 2>&1 & echo $!
 }
 govern() { # $1 = budget MB, $2 = log name, rest = govern options
     local mb=$1 name=$2; shift 2
@@ -285,7 +291,7 @@ t0=$(now); "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL" > /dev/null; ONE=$(py
 rss=$(sample_rss "$T/" "$T/rss6a")
 P=$(start_crowd 6a $N "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL"); G=$(govern $BUDGET 6a --scope $P)
 mon=$(watch_stops "$T/agents/claude" "$T/s6a"); t0=$(now)
-wait_for $P; secs=$(python3 -c "print(round($(now) - $t0 - 1, 1))"); kill $mon $rss $G 2>/dev/null
+wait_for $P; secs=$(python3 -c "print(round($(now) - $(cat "$T/start-6a"), 1))"); kill $mon $rss $G 2>/dev/null
 read maxp longest at_stop < "$T/s6a"; peak=$(cat "$T/rss6a"); done_n=$(finished 6a)
 midtask=$(grep -c "Paused claude" "$T/gov-6a.log"); allow=$(( BUDGET + EACH * 13 / 10 ))
 ideal=$(python3 -c "import math; print(round(math.ceil($N / max(1, $BUDGET // ($EACH * 6 // 5))) * $ONE, 1))")
@@ -304,9 +310,9 @@ wait_for $P; kill $rss $G 2>/dev/null; peak=$(cat "$T/rss6b"); done_n=$(finished
     || fail "6b nested: $done_n/16 finished; their programs peaked at $peak MB together, allowed $allow MB"
 
 # 6c. A crowd of tiny jobs on a Mac with room barely notices Headroom.
-t0=$(now); P=$(start_crowd 6c-free $N "$T/smalljob" 0.001 0.5); wait_for $P; free_t=$(python3 -c "print(round($(now) - $t0 - 1, 2))")
+t0=$(now); P=$(start_crowd 6c-free $N "$T/smalljob" 0.001 0.5); wait_for $P; free_t=$(python3 -c "print(round($(now) - $(cat "$T/start-6c-free"), 2))")
 P=$(start_crowd 6c $N "$T/smalljob" 0.001 0.5); G=$(govern 2048 6c --scope $P); t0=$(now)
-wait_for $P; gov_t=$(python3 -c "print(round($(now) - $t0 - 1, 2))"); kill $G 2>/dev/null
+wait_for $P; gov_t=$(python3 -c "print(round($(now) - $(cat "$T/start-6c"), 2))"); kill $G 2>/dev/null
 held=$(grep -c "Holding" "$T/gov-6c.log")
 python3 -c "import sys; sys.exit(0 if $gov_t <= $free_t + 1.0 else 1)" \
     && pass "6c tiny crowd: $N copies took ${gov_t}s with Headroom, ${free_t}s without (allowed: 1s more); $held held briefly until the first showed its size" \
@@ -314,7 +320,7 @@ python3 -c "import sys; sys.exit(0 if $gov_t <= $free_t + 1.0 else 1)" \
 
 # 6f. Once a kind of job is known to be tiny, its copies are never held, even with no room at all.
 # Two waves under one watcher with a 1 MB limit: the first teaches it the size, the second must all start at once.
-( sleep 1; for i in $(seq 12); do "$T/smalljob" 0.001 0.5 & done; wait
+( gov_ready 6f; for i in $(seq 12); do "$T/smalljob" 0.001 0.5 & done; wait
   wc -l < "$T/gov-6f.log" > "$T/mark6f"; for i in $(seq 12); do "$T/smalljob" 0.001 0.5 >> "$T/done-6f" 2>&1 & done; wait ) > /dev/null 2>&1 &
 P=$!; G=$(govern 1 6f --scope $P); wait_for $P; kill $G 2>/dev/null
 late=$(tail -n +$(( $(cat "$T/mark6f") + 1 )) "$T/gov-6f.log" | grep -c "Holding"); done_n=$(finished 6f)
@@ -338,7 +344,7 @@ P=$(start_crowd 7 12 "$T/smalljob" "$MB6" 3); G=$(govern 1 7 --scope $P)
 for _ in $(seq 40); do ps -axo stat=,command= | grep "$T/smalljob" | grep -q '^T' && break; sleep 0.25; done
 frozen=$(ps -axo stat=,command= | grep "$T/smalljob" | grep -c '^T')
 kill -9 $G; sleep 0.5
-G2=$(govern 4096 7b --watch --scope $P); sleep 2
+G2=$(govern 4096 7b --watch --scope $P); gov_ready 7b
 still=$(ps -axo stat=,command= | grep "$T/smalljob" | grep -c '^T')
 wait_for $P; kill $G2 2>/dev/null
 if [ "$frozen" -gt 0 ] && [ "$still" -eq 0 ]; then pass "7 crash recovery: $frozen copies waiting; after a hard crash the next copy released all of them"

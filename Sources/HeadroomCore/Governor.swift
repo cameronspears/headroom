@@ -191,7 +191,8 @@ public final class Governor {
 
     /// Calls `look` the instant a watched process starts a child, instead of waiting up to 0.1 s for the next tick.
     /// Under heavy CPU load the tick ran late and 16 copies were already 45 MB each when first seen, too late to hold.
-    /// The kernel tells us (kqueue, NOTE_FORK); the ticks stay as a safety net. Looks are at most every 20 ms.
+    /// The kernel tells us (kqueue, NOTE_FORK, and NOTE_EXEC when a fork becomes its program); the ticks stay as a
+    /// safety net. Looks are at most every 20 ms.
     public func onBirth(_ look: @escaping () -> Void) {
         kq = kqueue()
         guard kq >= 0 else { return }
@@ -220,7 +221,7 @@ public final class Governor {
         let new = pids.filter { watched.insert($0).inserted }
         guard !new.isEmpty else { return }
         var changes = new.map { kevent(ident: UInt($0), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_CLEAR | EV_RECEIPT),
-                                       fflags: UInt32(NOTE_FORK), data: 0, udata: nil) }
+                                       fflags: UInt32(NOTE_FORK | NOTE_EXEC), data: 0, udata: nil) }
         var receipts = changes
         _ = kevent(kq, &changes, Int32(changes.count), &receipts, Int32(receipts.count), nil)
     }
@@ -371,6 +372,9 @@ public final class Governor {
     /// While deciding, holds and starts are saved once at the end instead of once per copy
     /// (a crowd of 200 copies rewrote the file 200 times in one tick).
     private var deciding = false, pausedChanged = false, pendingLog: [String] = []
+    /// Holds decided this round, stopped only after the paused list is saved. Stopping first left a gap: a watcher
+    /// killed in it left a copy frozen with no record of it, and the next watcher never woke it.
+    private var pendingStops: [Int32: [Int32]] = [:]
     /// Each job's children, from the last tick: lets a hold stop a copy's whole tree without searching every job.
     private var children: [Int32: [Int32]] = [:]
     private func decide(now: Date) {
@@ -378,6 +382,7 @@ public final class Governor {
         defer {
             deciding = false
             if pausedChanged { pausedChanged = false; savePaused() }
+            stopPending()
             if !pendingLog.isEmpty { Self.appendLog(pendingLog); pendingLog = [] }
         }
         let crowdJobs = jobs.values.filter { $0.crowd != nil }
@@ -438,6 +443,12 @@ public final class Governor {
         // nothing else running (so every crowd always moves and nothing waits forever).
         let braking = now < brakeUntil
         for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
+            // A copy caught the instant it forked is still a copy of its parent: holding it then freezes it before it
+            // becomes its program, so it can never show what it is. Under load most of a 24-copy swarm was caught that
+            // way, counted as a second, unknown crowd, and the two halves together overshot the limit by 50%; known-tiny
+            // copies waited for room they didn't need. It gets 0.3 s to become its program (the kernel says when): 0.1 s
+            // still caught 3 of 12 on a busy Mac. A shell fork is about 2 MB, and can't take much in that time.
+            if !j.seen, !j.hatched, now.timeIntervalSince1970 - j.started < 0.3 { continue }
             let n = need(j)
             // Only when there is room, just less than the cautious guess: then a crowd mixing a long-running job with
             // workers can't wait forever. When memory is really full (48 agents that can't all fit), they keep waiting.
@@ -500,10 +511,11 @@ public final class Governor {
         while let p = stack.popLast() {
             for c in children[p] ?? [] where tree[c] == nil { if let cj = jobs[c] { tree[c] = cj.started; stack.append(c) } }
         }
-        if mode == .enforce { guard kill(pid, SIGSTOP) == 0 else { return }; for c in tree.keys where c != pid { kill(c, SIGSTOP) } }
         j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
         jobs[pid] = j
-        if deciding { pausedChanged = true } else { savePaused() }
+        // Recorded on disk before it's stopped, so a watcher that dies at any moment never strands it.
+        if mode == .enforce { pendingStops[pid] = [pid] + tree.keys.filter { $0 != pid } }
+        if deciding { pausedChanged = true } else { savePaused(); stopPending() }
         log("\(mode == .watch ? "Would hold" : "Holding") \(j.name) (\(formatBytes(j.tree))) — \(why)")
         if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, "hold") }
         episodes.decisionMade(at: Date())
@@ -511,7 +523,8 @@ public final class Governor {
 
     public func resume(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .paused else { return }
-        if mode == .enforce { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
+        // Held and let go in the same round: it was never stopped, so there's nothing to wake.
+        if mode == .enforce, pendingStops.removeValue(forKey: pid) == nil { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
         j.state = .running; j.pausedAt = nil; j.frozen = [:]
         jobs[pid] = j
         if deciding { pausedChanged = true } else { savePaused() }
@@ -531,6 +544,18 @@ public final class Governor {
             if let info = Proc.bsdInfo(pid), startTime(info) == entry[1] { kill(pid, SIGCONT) }
         }
         try? FileManager.default.removeItem(at: pausedFile)
+    }
+
+    private func stopPending() {
+        guard !pendingStops.isEmpty else { return }
+        var gone = false
+        for (pid, pids) in pendingStops {
+            // Gone before it could be stopped: it's not waiting on anything, so stop counting it as held.
+            guard kill(pid, SIGSTOP) == 0 else { jobs[pid]?.state = .running; jobs[pid]?.frozen = [:]; gone = true; continue }
+            for c in pids.dropFirst() { kill(c, SIGSTOP) }
+        }
+        pendingStops = [:]
+        if gone { savePaused() }
     }
 
     private func savePaused() {
