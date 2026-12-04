@@ -368,12 +368,13 @@ echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 fai
 # and reading the code never writes git's index (another agent's git may be waiting on its lock).
 ( cd "$T" && git init -q cv1 && cd cv1 && echo one > f && git add f && git -c user.name=p -c user.email=p@p commit -qm x && cd .. && git clone -q cv1 cv2 ) 
 idx=$(stat -f %m "$T/cv2/.git/index"); big='python3 -c "b=bytearray(200<<20); b[::4096]=b\"x\"*len(b[::4096]); import time; time.sleep(1)"'
+reps() { "$H" report | sed -n "s/^Repeats: \([0-9]*\) of.*/\1/p"; }; r0=$(reps)
 for d in cv1 cv2 edit; do [ $d = edit ] && { echo two > "$T/cv2/f"; echo one > "$T/cv2/f"; echo new > "$T/cv2/g"; d=cv2; }; (cd "$T/$d" && "$H" run -- "$big" >/dev/null 2>&1); done
 codes=$(grep -o '"code":"[0-9a-f]*"' "$T/history.jsonl" | tail -3 | cut -d'"' -f4 | tr '\n' ' ')
 set -- $codes
-[ "$#" = 3 ] && [ "$1" = "$2" ] && [ "$2" != "$3" ] && [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && "$H" report | grep -q "^Repeats: 1 of" \
+[ "$#" = 3 ] && [ "$1" = "$2" ] && [ "$2" != "$3" ] && [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && [ "$(reps)" = "$(( ${r0:-0} + 1 ))" ] \
     && pass "8e repeats: same command on the same code in two worktrees counted as 1 repeat; a new file changed the key; git's index untouched" \
-    || fail "8e repeats: codes='$codes' index $( [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && echo untouched || echo WRITTEN ) report='$("$H" report | head -1)'"
+    || fail "8e repeats: codes='$codes' index $( [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && echo untouched || echo WRITTEN ) repeats before ${r0:-0}, after $(reps), expected one more"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
 python3 - "$T" <<'PY'
