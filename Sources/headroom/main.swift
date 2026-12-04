@@ -293,12 +293,13 @@ case "bench-tick":
 case "run":
     // Run a batch: commands from stdin (one per line) or one command after `--`.
     var commands: [String] = []
-    var cap: Int?, label: String?, timeout: Double?
+    var cap: Int?, label: String?, timeout: Double?, expect: String?
     var i = args.index(after: args.firstIndex(of: "run")!)
     while i < args.count {
         switch args[i] {
         case "-j": i += 1; cap = i < args.count ? Int(args[i]) : nil
         case "--label": i += 1; label = i < args.count ? args[i] : nil
+        case "--expect": i += 1; expect = i < args.count ? (args[i] as NSString).expandingTildeInPath : nil
         case "--timeout":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else { print("--timeout needs a number of seconds, like --timeout 600"); exit(2) }
@@ -314,12 +315,12 @@ case "run":
         commands = commands.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
     }
     guard !commands.isEmpty else {
-        print("usage: printf '%s\\n' 'cmd 1' 'cmd 2' | headroom run [-j N] [--timeout SECONDS] [--label NAME]\n       headroom run -- cmd args")
+        print("usage: printf '%s\\n' 'cmd 1' 'cmd 2' | headroom run [-j N] [--timeout SECONDS] [--expect FILE] [--label NAME]\n       headroom run -- cmd args")
         exit(2)
     }
     signal(SIGINT) { _ in Runner.stopRequested = true }
     signal(SIGTERM) { _ in Runner.stopRequested = true }
-    let runner = Runner(commands: commands, maxParallel: cap, label: label, timeout: timeout) { print("headroom: " + $0); fflush(stdout) }
+    let runner = Runner(commands: commands, maxParallel: cap, label: label, timeout: timeout, expect: expect) { print("headroom: " + $0); fflush(stdout) }
     exit(runner.run().failed == 0 ? 0 : 1)
 
 case "learned":

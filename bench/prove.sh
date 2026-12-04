@@ -359,6 +359,11 @@ left=$(pgrep -f "sleep 9876" | wc -l | tr -d ' '); pkill -f "sleep 9876"
 echo "$out" | grep -q "stopped after" && [ "$left" = 0 ] && [ "$took" -lt 15 ] \
     && pass "8c hang: stopped ${took}s in, past its 2s limit, though it ignored the polite stop; nothing left running" \
     || fail "8c hang: took ${took}s, $left left running"
+# A job that exits 0 without writing its results file isn't trusted; one that writes it is.
+touch -t 202601010000 "$T/results.json"
+cd "$T" && stale=$("$H" run --expect "$T/results.json" -- true 2>&1); fresh=$("$H" run --expect "$T/results.json" -- "echo ok > results.json" 2>&1); cd "$ROOT"
+echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 failed" \
+    && pass "8d stale results: a job that left an old results file failed; one that wrote it passed" || fail "8d stale results: $(echo "$stale" | tail -1) / $(echo "$fresh" | tail -1)"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
 python3 - "$T" <<'PY'

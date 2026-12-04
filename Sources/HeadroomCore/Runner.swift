@@ -30,6 +30,9 @@ public final class Runner {
     let maxParallel: Int?
     /// Seconds a job may run before it's stopped. Nil: 3 times what this kind of job usually takes, if known.
     let timeout: Double?
+    /// A file each job must write. A job that exits 0 without touching it didn't do its work: a retry that never
+    /// started once left a 2-hour-old results file that looked like a fresh success.
+    let expect: String?
     let label: String
     /// The most common job type in the batch: what the plan and estimates are about.
     let mainSignature: String
@@ -53,8 +56,9 @@ public final class Runner {
     private let cores = ProcessInfo.processInfo.activeProcessorCount
     public static var stopRequested = false
 
-    public init(commands: [String], maxParallel: Int?, label: String?, timeout: Double? = nil, say: @escaping (String) -> Void) {
+    public init(commands: [String], maxParallel: Int?, label: String?, timeout: Double? = nil, expect: String? = nil, say: @escaping (String) -> Void) {
         self.timeout = timeout
+        self.expect = expect
         self.commands = commands
         let profiles = Profiles()
         self.profiles = profiles
@@ -227,6 +231,15 @@ public final class Runner {
 
     // MARK: - Watching and learning
 
+    /// Why the expected file doesn't prove this job's work, or nil if it does.
+    func staleOutput(since started: Date) -> String? {
+        guard let expect else { return nil }
+        var st = stat()
+        guard stat(expect, &st) == 0 else { return "it doesn't exist" }
+        let written = Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9)
+        return written < started.addingTimeInterval(-1) ? "it was last written \(Runner.duration(Date().timeIntervalSince(written))) ago, before the job started" : nil
+    }
+
     /// How long a job of this kind may run: --timeout, else 3 times its usual time and at least 2 minutes. Nil when
     /// nothing is known: a first run can't be judged, and a render that really takes an hour mustn't be killed at 10 minutes.
     func limit(_ sig: String) -> Double? {
@@ -272,6 +285,9 @@ public final class Runner {
                 // The shell's own words, so a missing program can't hide in a log nobody reads.
                 let last = (try? String(contentsOfFile: logPath, encoding: .utf8))?.split(separator: "\n").last.map(String.init) ?? ""
                 say("[\(job.index + 1)/\(commands.count)] didn't start: \(code == 127 ? "command not found" : "not allowed to run")\(last.isEmpty ? "" : " (\(last))"). Check the name; on a Mac, GNU tools like `timeout` aren't there (use --timeout).")
+            } else if code == 0, let stale = staleOutput(since: job.started) {
+                failed += 1
+                say("[\(job.index + 1)/\(commands.count)] exited 0 but didn't write \(expect!): \(stale). Don't trust its results. Log: \(logPath)")
             } else if code == 0 {
                 done += 1
                 let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
