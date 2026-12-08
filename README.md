@@ -23,7 +23,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 - **Holds back crowds.** What fills a 16 GB Mac is rarely one huge job. It's a crowd: an agent starts 48 copies of Claude, 8 Blenders or a pool of test workers at once, each modest, together far more than fits. Headroom spots copies started together and lets each extra one start only when there's memory for it. The rest wait from birth, before they've taken anything.
 - **Tells the agent.** A Claude Code hook warns Claude when memory is tight, or before it launches a program known to be heavy: "Blender peaks at about 3 GB per process. About 2 can run at once right now."
 - **Keeps the disk from filling up.** Every agent works in its own copy of your repo, and those copies are mostly the same bytes. `headroom disk` stores identical files once, gives new worktrees a shared `node_modules`, and trims package caches. It never deletes your files. See [Disk](#disk).
-- **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight. Services launchd runs on purpose (launch agents, `brew services`) never count.
+- **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight. Automatic stops only take ones whose starter has closed and that have sat idle 10 minutes; one in a deleted folder whose starter is still open is listed for you to decide. Services launchd runs on purpose (launch agents, `brew services`) never count.
 
 ## Status
 
@@ -45,7 +45,7 @@ cd headroom
 ./scripts/install.sh
 ```
 
-This builds Headroom, puts it in Applications, and sets it to start at login. If it ever crashes, macOS restarts it within seconds, so a paused job is never left frozen.
+This builds Headroom, puts it in Applications, and sets it to start at login. If it ever crashes, macOS restarts it within seconds, so a paused job is never left frozen. Turning "Keep Headroom running" off in Settings quits it, after a warning if jobs are waiting; it can only be turned on from the Applications folder.
 
 Then connect it to Claude Code:
 
@@ -240,7 +240,7 @@ swift build -c release                        # builds the app and the command
 scripts/bundle.sh                             # wraps them as dist/Headroom.app
 HEADROOM_STATE_DIR=$(mktemp -d) .build/release/headroom bench-tick   # cost of one governor check (beside the running app)
 .build/release/headroom bench-report          # cost of one full memory scan
-dist/Headroom.app/Contents/MacOS/Headroom --hero --snapshot out.png   # draw the panel to an image
+dist/Headroom.app/Contents/MacOS/Headroom --hero --snapshot out.png   # draw the panel to an image (agent jobs show as standing by)
 ```
 
 The design follows a written set of rules: colour roles in light and dark (`Sources/HeadroomBar/Theme.swift`), every text and mark pair passing WCAG contrast in both themes, status shown with a word and an icon shape as well as colour, and nothing smaller than 12 pt.

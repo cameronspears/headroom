@@ -463,6 +463,7 @@ public final class Runner {
 
     func estimate(_ sig: String, remaining: Int, k: Int) -> Double? {
         let k = max(1, min(k, remaining))
+        guard sig != "job" else { return nil }   // unnamed commands share one record: its time says nothing about these
         guard let perJob = profiles.speeds(sig)[k]?.seconds ?? profiles.seconds(sig) else { return nil }
         return (Double(remaining) / Double(k)).rounded(.up) * perJob
     }

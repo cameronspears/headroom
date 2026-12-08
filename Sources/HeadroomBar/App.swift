@@ -11,7 +11,8 @@ struct HeadroomApp: App {
         if args.contains("--install") {
             // Register the login agent; launchd then starts the real, supervised copy.
             do { try LoginAgent.install(); print("Installed: Headroom starts at login and is running now.") }
-            catch { print("Could not register: \(error.localizedDescription)") }
+            // Non-zero, so install.sh stops instead of saying it's running when nothing is.
+            catch { print("Could not register: \(error.localizedDescription)"); exit(1) }
             exit(0)
         }
         if args.contains("--uninstall") {
