@@ -126,7 +126,7 @@ public struct Report: Codable {
             let reason: String
             if let cwd = p.cwd, cwd != "/", !FileManager.default.fileExists(atPath: cwd) {
                 reason = "Its folder was deleted"
-            } else if p.ppid == 1 {
+            } else if p.ppid == 1, !p.isLaunchdService {
                 reason = "Whatever started it has closed"
             } else { continue }
             found.append(Leftover(root: Member(proc: p, label: Classify.label(p)), reason: reason,

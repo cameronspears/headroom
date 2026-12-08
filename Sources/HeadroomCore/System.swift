@@ -221,6 +221,38 @@ public struct Proc: Codable, Identifiable {
         return out
     }
 
+    /// One variable from a process's environment, or nil.
+    static func environment(_ pid: Int32, _ name: String) -> String? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return nil }
+        let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
+        var i = 4, seen = 0
+        while i < size, buf[i] != 0 { i += 1 }   // exec path
+        while i < size, buf[i] == 0 { i += 1 }   // padding
+        while seen < argc, i < size { while i < size, buf[i] != 0 { i += 1 }; i += 1; seen += 1 }   // arguments
+        let prefix = Array((name + "=").utf8)
+        while i < size, buf[i] != 0 {
+            let start = i
+            while i < size, buf[i] != 0 { i += 1 }
+            if i - start >= prefix.count, buf[start..<start + prefix.count].elementsEqual(prefix) {
+                return String(decoding: buf[(start + prefix.count)..<i], as: UTF8.self)
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// A service launchd runs on purpose (a launch agent, `brew services`): launchd names each job it starts in
+    /// XPC_SERVICE_NAME. What apps start carries the app's name ("application.…"), and terminals "0". Such a service has
+    /// no parent but launchd, like a leftover, and was stopped as one when memory got tight.
+    public var isLaunchdService: Bool {
+        guard ppid == 1, let job = Proc.environment(pid, "XPC_SERVICE_NAME") else { return false }
+        return !job.isEmpty && job != "0" && !job.hasPrefix("application.")
+    }
+
     /// True if this pid still refers to the same process we saw (pids get reused).
     public var stillAlive: Bool {
         guard let info = Proc.bsdInfo(pid) else { return false }
