@@ -52,8 +52,22 @@ public final class Profiles {
 
     static let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
 
+    /// One entry that can't be read is skipped, not the whole file.
+    private struct Lenient: Decodable {
+        let entry: Entry?
+        init(from decoder: Decoder) throws { entry = try? Entry(from: decoder) }
+    }
+
     private static func read(_ url: URL) -> [String: Entry] {
-        var all = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: url))) ?? [:]
+        guard let data = FileManager.default.contents(atPath: url.path) else { return [:] }
+        // A file that isn't JSON at all (edited by hand, say) is kept aside rather than saved over: read as empty, the
+        // next save would have replaced everything learned with this process's few changes.
+        guard let lenient = try? JSONDecoder().decode([String: Lenient].self, from: data) else {
+            let aside = url.deletingPathExtension().appendingPathExtension("unreadable.json")
+            if rename(url.path, aside.path) == 0 { Governor.appendLog("Couldn't read what Headroom had learned, so it was kept as \(aside.lastPathComponent) and learning starts over.") }
+            return [:]
+        }
+        var all = lenient.compactMapValues(\.entry)
         // Fragments of command lines learned as job names before names were checked (`-n`, half a `node -e` script).
         all = all.filter { Governor.isJobName($0.key) }
         all["git"] = nil // learned before git was split by subcommand: it mixed 2 MB `status` with 1.2 GB repacks

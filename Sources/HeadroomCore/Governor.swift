@@ -169,7 +169,7 @@ public final class Governor {
     /// Returns nil if another governor (the app or `headroom govern`) is already running.
     public init?(reserveBytes: UInt64? = nil) {
         stateDir = Governor.stateDir
-        let fd = open(stateDir.appendingPathComponent("governor.lock").path, O_CREAT | O_RDWR, 0o644)
+        let fd = open(stateDir.appendingPathComponent("governor.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return nil }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return nil }
         lockFD = fd
@@ -485,7 +485,12 @@ public final class Governor {
             let n = need(j)
             // Only when there is room, just less than the cautious guess: then a crowd mixing a long-running job with
             // workers can't wait forever. When memory is really full (48 agents that can't all fit), they keep waiting.
-            let stuck = room > 0 && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
+            // And once a copy has waited 10 minutes, room or not: a crowd beside a job that never ends (a dev server
+            // started with its tests) kept the rest frozen for as long as memory stayed short. Still one a minute, and
+            // not while the Mac is writing to swap.
+            let waited = now.timeIntervalSince1970 - j.started
+            let longWait = waited >= 600 && !braking
+            let stuck = (room > 0 || longWait) && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
             // Only on the word of copies that have finished: a running copy that looks settled at 9 MB may be about
             // to load 50, and trusting it let a whole swarm through at once (1,313 MB against a 315 MB limit).
@@ -494,11 +499,10 @@ public final class Governor {
             // A copy with nothing else in its group goes even without room, so every group moves. Not one known to need
             // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
             // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
-            let waited = now.timeIntervalSince1970 - j.started
             let tooBig = n >= Self.bigBytes && n > reallyFree() && waited < 600
             if fits || ((alone || stuck) && !tooBig) {
                 if j.state == .paused {
-                    resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes ? "it waited 10 minutes, so it goes"
+                    resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes || (!alone && room <= 0) ? "it waited 10 minutes, so it goes"
                         : alone ? "nothing else in its group is running" : "its group let nothing in for a minute, so one goes")
                 }
                 lastProgress[j.crowd!] = now
@@ -560,7 +564,12 @@ public final class Governor {
     public func resume(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .paused else { return }
         // Held and let go in the same round: it was never stopped, so there's nothing to wake.
-        if pendingStops.removeValue(forKey: pid) == nil, j.stopped { for c in j.frozen.keys where c != pid { kill(c, SIGCONT) }; kill(pid, SIGCONT) }
+        // Each child only if it's still the same process: one killed while frozen may have handed its pid to a stranger,
+        // and waking that could resume something you stopped with Ctrl-Z.
+        if pendingStops.removeValue(forKey: pid) == nil, j.stopped {
+            for (c, t) in j.frozen where c != pid { if let i = Proc.bsdInfo(c), startTime(i) == t { kill(c, SIGCONT) } }
+            kill(pid, SIGCONT)
+        }
         j.state = .running; j.pausedAt = nil; j.frozen = [:]; j.stopped = false
         jobs[pid] = j
         if deciding { pausedChanged = true } else { savePaused() }

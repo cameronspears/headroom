@@ -116,7 +116,11 @@ case "stop":
 case "govern":
     // Run the governor in this terminal (the menu bar app runs the same thing in the background).
     guard let gov = Governor() else { print("A governor is already running (probably the Headroom app)."); exit(1) }
-    if let i = args.firstIndex(of: "--scope"), i + 1 < args.count { gov.scope = Int32(args[i + 1]) }
+    if let i = args.firstIndex(of: "--scope") {
+        // A scope that isn't a process id used to govern every agent job instead of one.
+        guard i + 1 < args.count, let pid = Int32(args[i + 1]), pid > 1 else { print("--scope needs a process id, like --scope 1234"); exit(2) }
+        gov.scope = pid
+    }
     gov.keepOnTime()
     gov.mode = args.contains("--watch") ? .watch : .enforce
     print("Governing \(gov.scope.map { "process \($0) and its children" } ?? "agent jobs"). Keeping \(formatBytes(gov.reserveBytes)) free. Ctrl-C to stop (paused jobs are resumed).")
@@ -135,10 +139,26 @@ case "govern":
 case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""):
     // Add or remove the hook in ~/.claude/settings.json, keeping everything else and a backup.
     let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
-    let url = home.appendingPathComponent(".claude/settings.json")
-    var settings = (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
+    // The file a link points to: written in place of the link, a symlinked settings.json became a plain copy.
+    let url = home.appendingPathComponent(".claude/settings.json").resolvingSymlinksInPath()
+    // Never write over settings that couldn't be read. A file that was cut short, unreadable, or not what Claude Code
+    // writes was read as empty, and the hook was saved over it: every other setting was gone, with no backup after the first.
+    func refuse(_ why: String) -> Never {
+        print("Left ~/.claude/settings.json unchanged: \(why) Fix the file (or move it aside), then run this again.")
+        exit(1)
+    }
+    var settings: [String: Any] = [:]
+    if FileManager.default.fileExists(atPath: url.path) {
+        guard let data = FileManager.default.contents(atPath: url.path) else { refuse("it can't be read.") }
+        if !data.allSatisfy({ " \t\r\n".utf8.contains($0) }) {
+            guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { refuse("it isn't valid JSON settings.") }
+            settings = parsed
+        }
+    }
     let me = myPath
+    guard settings["hooks"] == nil || settings["hooks"] is [String: Any] else { refuse("its \"hooks\" isn't in the form Claude Code uses.") }
     var hooks = settings["hooks"] as? [String: Any] ?? [:]
+    guard hooks["PreToolUse"] == nil || hooks["PreToolUse"] is [[String: Any]] else { refuse("its \"PreToolUse\" hooks aren't in the form Claude Code uses.") }
     var pre = (hooks["PreToolUse"] as? [[String: Any]] ?? []).filter { entry in
         !((entry["hooks"] as? [[String: Any]]) ?? []).contains { ($0["command"] as? String)?.hasSuffix("headroom hook") == true }
     }
@@ -153,7 +173,8 @@ case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""
         try? FileManager.default.copyItem(at: url, to: backup)
     }
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes]).write(to: url)
+    // In one step, so a crash halfway can't leave half a file.
+    try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes]).write(to: url, options: .atomic)
     print(args.dropFirst().first == "install"
           ? "Hook added to ~/.claude/settings.json (backup: settings.json.before-headroom). New Claude Code sessions pick it up."
           : "Hook removed from ~/.claude/settings.json (backup: settings.json.before-headroom).")
@@ -193,7 +214,8 @@ case "disk":
         let n = Disk.adopt().adopted
         print(n == 0 ? "No new worktree needed node_modules." : "\(n) worktree\(n == 1 ? "" : "s") now share\(n == 1 ? "s" : "") node_modules with a matching checkout.")
     case "trim":
-        print("Trimmed package caches, freeing about \(formatBytes(Disk.trim(progress: say))).")
+        guard let freed = Disk.trim(progress: say) else { print("Another disk job is running. Try again in a few minutes."); exit(1) }
+        print("Trimmed package caches, freeing about \(formatBytes(freed)).")
     case "keep":
         Disk.keep()
     case "block":
@@ -201,6 +223,7 @@ case "disk":
         print(args.count > 2 ? Disk.firstBlock(args[2]) ?? -1 : -1)
     case "watch":
         // Add folders to look after: each a repo, or a folder of repos.
+        guard Disk.configReadable else { print("Left \(Governor.stateDir.path)/disk.json unchanged: it isn't valid settings. Fix it or move it aside, then run this again."); exit(1) }
         var cfg = Disk.config()
         for p in args.dropFirst(2) where !p.hasPrefix("-") {
             let full = URL(fileURLWithPath: (p as NSString).expandingTildeInPath).standardizedFileURL.path
@@ -223,7 +246,11 @@ case "disk":
 
 case "report":
     // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
-    let all = Measure.read("episodes.jsonl"), decisions = Measure.read("decisions.jsonl").filter { $0["v"] as? Int == 2 }
+    // Only the fields the report uses, decoded in one pass: the decisions log holds tens of thousands of lines.
+    struct Decision: Decodable { let v: Int?; let kind: String?; let waited_s: Int?; let lived_s: Int?; let peak_mb: Int? }
+    struct Heavy: Decodable { let cmd: String?; let code: String?; let ran: Double? }
+    let all = Measure.read("episodes.jsonl")
+    let decisions = Measure.decode(Decision.self, Measure.dir.appendingPathComponent("decisions.jsonl").path).filter { $0.v == 2 }
     let before = all.filter { $0["v"] == nil }, after = all.filter { $0["v"] as? Int == 2 }
     func days(_ e: [[String: Any]]) -> Double {
         let t = e.compactMap { $0["at"] as? Double }
@@ -235,14 +262,11 @@ case "report":
                      name, e.count, d, Double(e.count) / d, Double(mb) / 1024 / d))
     }
     // Work done twice: the same command on the exact same code. A stored result would have made the repeat free.
-    let history = (try? String(contentsOf: Governor.stateDir.appendingPathComponent("history.jsonl"), encoding: .utf8)) ?? ""
-    let keyed = history.split(separator: "\n").compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
-        .filter { $0["cmd"] != nil && $0["code"] != nil }
+    let keyed = Measure.decode(Heavy.self, Governor.stateDir.appendingPathComponent("history.jsonl").path).filter { $0.cmd != nil && $0.code != nil }
     if !keyed.isEmpty {
         var seen = Set<String>(), repeats = 0, secs = 0.0
         for r in keyed {
-            let key = "\(r["cmd"]!) \(r["code"]!)"
-            if !seen.insert(key).inserted { repeats += 1; secs += r["ran"] as? Double ?? 0 }
+            if !seen.insert(r.cmd! + " " + r.code!).inserted { repeats += 1; secs += r.ran ?? 0 }
         }
         print("Repeats: \(repeats) of \(keyed.count) heavy jobs ran a command already run on the exact same code,"
               + " \(Runner.duration(secs)) of work a stored result could have skipped.")
@@ -277,10 +301,10 @@ case "report":
             print("    \(n): \(t) of \(after.count) times, up to \(formatBytes(UInt64(chatMB[n]!) << 20))")
         }
     }
-    let holds = decisions.filter { $0["kind"] as? String == "hold" }, pauses = decisions.filter { $0["kind"] as? String == "pause" }
-    let waited = holds.compactMap { $0["waited_s"] as? Int }
+    let holds = decisions.filter { $0.kind == "hold" }, pauses = decisions.filter { $0.kind == "pause" }
+    let waited = holds.compactMap(\.waited_s)
     print("  Crowd copies held at birth: \(holds.count), waiting \(waited.isEmpty ? 0 : waited.reduce(0, +) / waited.count)s on average, \(waited.max() ?? 0)s at most.")
-    let wrong = pauses.filter { ($0["lived_s"] as? Int ?? 0) < 120 || ($0["peak_mb"] as? Int ?? 0) < 512 }
+    let wrong = pauses.filter { ($0.lived_s ?? 0) < 120 || ($0.peak_mb ?? 0) < 512 }
     if !pauses.isEmpty { print("  Safety net: removed on 2 Dec 2026 by the rule above, after \(wrong.count) of its \(pauses.count) mid-run pauses were wrong calls.") }
     print("")
 
@@ -297,8 +321,8 @@ case "report":
 case "bench-report":
     _ = Report.take()
     let loops = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "20") ?? 20
-    let t0 = Date(); for _ in 0..<loops { _ = Report.take() }
-    print(String(format: "report: %.2f ms", Date().timeIntervalSince(t0) * 50))
+    let t0 = Date(); for _ in 0..<max(1, loops) { _ = Report.take() }
+    print(String(format: "report: %.2f ms", Date().timeIntervalSince(t0) * 1000 / Double(max(1, loops))))
     let t1 = Date(); for _ in 0..<20 { _ = Proc.snapshot() }
     print(String(format: "  of which reading processes: %.2f ms", Date().timeIntervalSince(t1) * 50))
 
@@ -312,7 +336,7 @@ case "bench-tick":
     gov.mode = .watch   // measures; never holds anything (it ran beside the real watcher, and exits without letting go)
     gov.tick()
     FileHandle.standardError.write("watching \(gov.jobs.count) agent processes\n".data(using: .utf8)!)
-    let n = Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "300") ?? 300
+    let n = max(1, Int(ProcessInfo.processInfo.environment["LOOPS"] ?? "300") ?? 300)
     func cpu() -> Double { var t = timespec(); clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return Double(t.tv_sec) * 1e3 + Double(t.tv_nsec) / 1e6 }
     var ms: [Double] = []
     for _ in 0..<n { usleep(100_000); let a = cpu(); gov.tick(); ms.append(cpu() - a) }
@@ -326,9 +350,16 @@ case "run":
     var i = args.index(after: args.firstIndex(of: "run")!)
     while i < args.count {
         switch args[i] {
-        case "-j": i += 1; cap = i < args.count ? Int(args[i]) : nil
-        case "--label": i += 1; label = i < args.count ? args[i] : nil
-        case "--expect": i += 1; expect = i < args.count ? (args[i] as NSString).expandingTildeInPath : nil
+        case "-j":
+            // 0 or less started nothing and waited forever; a word was quietly ignored, and `-j -- make` lost `make`.
+            i += 1
+            guard i < args.count, let n = Int(args[i]), n >= 1 else { print("-j needs a number of 1 or more, like -j 4"); exit(2) }
+            cap = n
+        case "--label", "--expect":
+            let flag = args[i]
+            i += 1
+            guard i < args.count, args[i] != "--" else { print("\(flag) needs a value, like \(flag) \(flag == "--label" ? "renders" : "results.json")"); exit(2) }
+            if flag == "--label" { label = args[i] } else { expect = (args[i] as NSString).expandingTildeInPath }
         case "--timeout":
             i += 1
             guard i < args.count, let t = Double(args[i]), t > 0 else { print("--timeout needs a number of seconds, like --timeout 600"); exit(2) }

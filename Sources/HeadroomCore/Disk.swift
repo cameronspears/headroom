@@ -22,6 +22,24 @@ public enum Disk {
         public var minBytes: Int64 = 64 << 10
         /// Files changed more recently than this are left alone: someone may still be writing them.
         public var quietHours: Double = 24
+
+        public init() {}
+        /// Any setting left out keeps its default. Every key used to be required, so `{"roots": ["/x"]}` written by hand
+        /// was rejected whole, the defaults were used instead, and the next `disk watch` saved over the folders you'd set.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let d = Config()
+            roots = try c.decodeIfPresent([String].self, forKey: .roots) ?? d.roots
+            minBytes = try c.decodeIfPresent(Int64.self, forKey: .minBytes) ?? d.minBytes
+            quietHours = try c.decodeIfPresent(Double.self, forKey: .quietHours) ?? d.quietHours
+        }
+
+        /// The roots to walk: each once, and none that sits inside another. A folder inside one already watched was
+        /// walked twice, and each file counted as sharing storage with itself.
+        var distinctRoots: [String] {
+            let clean = Array(Set(roots.map { URL(fileURLWithPath: $0).standardizedFileURL.path })).sorted()
+            return clean.filter { r in !clean.contains { $0 != r && r.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") } }
+        }
     }
 
     public struct RepoUse: Codable {
@@ -48,6 +66,20 @@ public enum Disk {
         public var trimFreed: UInt64 = 0
         public var repos: [RepoUse] = []
         public var unreadable: [String] = []
+
+        public init() {}
+        /// Anything missing keeps its default: a field added by a newer Headroom rejected the whole file, which forgot
+        /// when caches were last trimmed and trimmed them again.
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            func get<T: Decodable>(_ k: CodingKeys, _ d: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)).flatMap { $0 } ?? d }
+            lastShare = get(.lastShare, nil); lastTrim = get(.lastTrim, nil)
+            seconds = get(.seconds, 0); filesSeen = get(.filesSeen, 0)
+            sharedBytes = get(.sharedBytes, 0); sharedFiles = get(.sharedFiles, 0)
+            lastNewlyShared = get(.lastNewlyShared, 0); lastFreed = get(.lastFreed, 0); totalFreed = get(.totalFreed, 0)
+            adopted = get(.adopted, 0); trimFreed = get(.trimFreed, 0)
+            repos = get(.repos, []); unreadable = get(.unreadable, [])
+        }
     }
 
     static var configURL: URL { Governor.stateDir.appendingPathComponent("disk.json") }
@@ -56,6 +88,11 @@ public enum Disk {
 
     public static func config() -> Config {
         (try? JSONDecoder().decode(Config.self, from: Data(contentsOf: configURL))) ?? Config()
+    }
+    /// False when disk.json exists but can't be read as settings: saving then would replace the folders in it.
+    public static var configReadable: Bool {
+        guard let data = FileManager.default.contents(atPath: configURL.path) else { return !FileManager.default.fileExists(atPath: configURL.path) }
+        return (try? JSONDecoder().decode(Config.self, from: data)) != nil
     }
     public static func save(_ c: Config) {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -115,7 +152,7 @@ public enum Disk {
         let cutoff = time(nil) - Int(quiet * 3600)
         let me = geteuid()
         var seen = 0
-        for root in cfg.roots {
+        for root in cfg.distinctRoots {
             guard access(root, R_OK) == 0 else { unreadable.append(root); continue }
             var argv: [UnsafeMutablePointer<CChar>?] = [strdup(root), nil]
             defer { free(argv[0]) }
@@ -404,7 +441,7 @@ public enum Disk {
     /// Every `<repo>/.claude/worktrees` folder under the roots.
     public static func worktreeFolders(_ cfg: Config = config()) -> [String] {
         var out: [String] = []
-        for root in cfg.roots {
+        for root in cfg.distinctRoots {
             let direct = root + "/.claude/worktrees"
             if isDir(direct) { out.append(direct); continue }
             for name in (try? FileManager.default.contentsOfDirectory(atPath: root)) ?? [] {
@@ -497,7 +534,11 @@ public enum Disk {
     /// Only when the disk is nearly full: empties whole caches.
     static let deep = ["npm cache clean --force", "bun pm cache rm", "python3 -m pip cache purge", "go clean -cache"]
 
-    public static func trim(progress: ((String) -> Void)? = nil) -> UInt64 {
+    public static func trim(progress: ((String) -> Void)? = nil) -> UInt64? {
+        // One disk job at a time: a `share` running meanwhile saved its own copy of the state over this one's record,
+        // and trimming (deep trimming, when the disk is nearly full) ran again the next hour.
+        guard let fd = lock() else { return nil }
+        defer { close(fd) }
         let (before, total) = space()
         let nearlyFull = total > 0 && Double(before) / Double(total) < 0.10
         var ran: [String] = []

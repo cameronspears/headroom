@@ -78,12 +78,27 @@ public final class Runner {
         self.say = say
         pending = Array(commands.indices)
         reserve = Governor.defaultReserve(MemoryStatus.read().totalBytes)
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        logDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Headroom/runs/\(stamp)-\(self.label.filter { $0.isLetter || $0.isNumber })")
+        let runs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom/runs")
+        // The pid keeps two batches of the same name started in the same second apart: they shared a folder, and each
+        // one's job-1.log overwrote the other's.
+        logDir = runs.appendingPathComponent("\(Runner.stamp(Date()))-\(self.label.filter { $0.isLetter || $0.isNumber })-\(getpid())")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        Runner.pruneRuns(runs)
         try? FileManager.default.createDirectory(at: Runner.batchDir, withIntermediateDirectories: true)
         statusFile = Runner.batchDir.appendingPathComponent("\(getpid()).json")
+    }
+
+    /// A folder name's date, which sorts in time order as text: 2026-12-07T22-52-01Z.
+    static func stamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d).replacingOccurrences(of: ":", with: "-") }
+    /// How long a batch's job logs are kept. Nothing removed them: one Mac had 1,146 batch folders after a week.
+    static let keepRuns: TimeInterval = 14 * 86400
+    /// Removes batch folders older than `keepRuns`, judged by the date in their name, so no folder needs a look of its own.
+    static func pruneRuns(_ runs: URL, now: Date = Date()) {
+        let cutoff = stamp(now.addingTimeInterval(-keepRuns))
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: runs.path)) ?? []
+        where name.count > cutoff.count && name.first?.isNumber == true && name.prefix(cutoff.count) < cutoff {
+            try? FileManager.default.removeItem(at: runs.appendingPathComponent(name))
+        }
     }
 
     // MARK: - The loop
@@ -97,6 +112,11 @@ public final class Runner {
             return unsafeBitCast(old.__sigaction_u.__sa_handler, to: Int.self) != 1 // SIG_IGN is handler 1
         }
         for sig in heard { signal(sig, SIG_IGN) }
+        // A reader that goes away (`headroom run … | head -3`, an agent's pipe closing) used to kill the batch on its next
+        // line of output, leaving its jobs running with nobody counting their memory. Now the batch carries on unheard.
+        signal(SIGPIPE, SIG_IGN)
+        // Inherited "ignore child exits" makes macOS reap the jobs itself, and the batch never saw them finish.
+        signal(SIGCHLD, SIG_DFL)
         var changes = heard.map { sig in
             kevent(ident: UInt(sig), filter: Int16(EVFILT_SIGNAL), flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: nil)
         }
@@ -158,7 +178,9 @@ public final class Runner {
         let now = Date()
         if let last = lastSwapouts, status.swapouts > last + 64 { brakeUntil = now.addingTimeInterval(3) }
         lastSwapouts = status.swapouts
-        guard now > brakeUntil else { return false }
+        // A batch with nothing running still starts one: swapping caused by other apps can go on for minutes, and the
+        // brake, renewed on every look, stopped the batch for all of it. The watcher lets a lone copy go the same way.
+        guard now > brakeUntil || running.isEmpty else { return false }
 
         // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
         // the cost onto them. Count what was squeezed since this wave began or a minute ago, whichever is later
@@ -171,11 +193,14 @@ public final class Runner {
         guard !pending.isEmpty else { return false }
         // One batch decides at a time, and publishes what it took before letting the next decide.
         // Without this, two batches starting together both see the same free memory and both take it.
-        let lock = open(Governor.stateDir.appendingPathComponent("admission.lock").path, O_CREAT | O_RDWR, 0o644)
-        flock(lock, LOCK_EX)
+        // Waits at most 2 seconds: a batch stopped with Ctrl-Z while deciding keeps the lock, and waiting for it without a
+        // limit stopped every other batch on the Mac until that one was resumed. A stopped batch starts nothing, so
+        // deciding without it can't double-book what it would take.
+        let lock = open(Governor.stateDir.appendingPathComponent("admission.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+        let locked = lock >= 0 && Runner.lock(lock, within: 2)
         var started = false
         // What was taken is published before the next batch may decide.
-        defer { if started { writeStatus() }; flock(lock, LOCK_UN); close(lock) }
+        defer { if started { writeStatus() }; if locked { flock(lock, LOCK_UN) }; if lock >= 0 { close(lock) } }
         var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
             - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
         while let idx = pending.first {
@@ -207,6 +232,16 @@ public final class Runner {
             started = true
         }
         return started
+    }
+
+    /// Takes an exclusive lock, waiting at most `seconds`. False if someone else kept it that long.
+    static func lock(_ fd: Int32, within seconds: Double) -> Bool {
+        let deadline = FastPath.now() + seconds
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR, FastPath.now() < deadline else { return false }
+            usleep(5_000)
+        }
+        return true
     }
 
     /// The batch size to aim for: the fastest one measured, or a guess from cores per job.
@@ -251,10 +286,12 @@ public final class Runner {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        // Own group, so stopping it stops its children. Stop signals back to normal: the batch ignores them (it hears
-        // them through its kqueue), and an ignored signal is inherited, so jobs would shrug off every polite stop.
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF))
-        posix_spawnattr_setpgroup(&attr, 0)
+        // Own session, so its own group (stopping the group stops its children) and no terminal: in the terminal's
+        // session but not its foreground group, a job that asked for input (ssh's passphrase, sudo, `zsh -i`) stopped
+        // itself, and the batch waited on it forever. Now such a job fails at once and says why in its log.
+        // Stop signals back to normal: the batch ignores them (it hears them through its kqueue), and an ignored signal
+        // is inherited, so jobs would shrug off every polite stop.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF))
         var defaults = sigset_t()
         sigemptyset(&defaults)
         for sig in heard { sigaddset(&defaults, sig) }
@@ -311,7 +348,14 @@ public final class Runner {
         for (pid, job) in running {
             var status: Int32 = 0
             var usage = rusage()
-            guard wait4(pid, &status, WNOHANG, &usage) == pid else { continue }
+            let got = wait4(pid, &status, WNOHANG, &usage)
+            // Already reaped by someone else (ECHILD): it's gone, and how it ended can't be known, so it counts as failed.
+            if got < 0, errno == ECHILD {
+                running[pid] = nil; failed += 1
+                say("[\(job.index + 1)/\(commands.count)] ended, but how couldn't be read. Counted as failed.")
+                continue
+            }
+            guard got == pid else { continue }
             running[pid] = nil
             let wall = Date().timeIntervalSince(job.started)
             let exited = status & 0x7F == 0

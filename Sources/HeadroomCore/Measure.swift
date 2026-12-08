@@ -42,12 +42,48 @@ public enum Measure {
                 if n > 0 { off += n } else if n < 0, errno == EINTR { continue } else { return }
             }
         }
+        rotateIfFull(fd, path)
     }
 
-    public static func read(_ file: String) -> [[String: Any]] {
-        guard let text = try? String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").compactMap {
-            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+    /// Most a log may hold before it starts over. The one before is kept as `<name>.1`, so a log never takes more than
+    /// twice this, and readers still see the last stretch (journald's idea: cap the size, drop the oldest). Uncapped, the
+    /// log grew 16 MB and the decisions 11 MB in a week, and `headroom report` took 0.4 s reading them.
+    static let maxLogBytes: off_t = 8 << 20
+
+    /// Called by whoever wrote the line that took the file past the cap. Several writers may notice at once: each locks
+    /// the file it wrote to and moves it aside only if the name still points at it, so a second writer can't move the
+    /// fresh, nearly empty file over the full one just set aside.
+    private static func rotateIfFull(_ fd: Int32, _ path: String) {
+        var mine = stat(), named = stat()
+        guard fstat(fd, &mine) == 0, mine.st_size > maxLogBytes, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+        defer { flock(fd, LOCK_UN) }
+        guard stat(path, &named) == 0, named.st_ino == mine.st_ino, named.st_dev == mine.st_dev else { return }
+        rename(path, path + ".1")
+    }
+
+    /// Every line of a log, the older part first. Lines that aren't whole JSON (a write cut short) are skipped.
+    public static func read(_ file: String) -> [[String: Any]] { lines(dir.appendingPathComponent(file).path) }
+    static func lines(_ path: String) -> [[String: Any]] {
+        [path + ".1", path].flatMap { p -> [[String: Any]] in
+            guard let data = FileManager.default.contents(atPath: p) else { return [] }
+            return data.split(separator: 0x0A).compactMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        }
+    }
+
+    /// Every line of a log as `T`, the older part first, reading only the fields `T` names. All lines are decoded as one
+    /// array in a single pass, which is several times faster than one parse per line; if any line is broken (a write cut
+    /// short), it falls back to line by line and skips the broken ones.
+    public static func decode<T: Decodable>(_ type: T.Type, _ path: String) -> [T] {
+        let dec = JSONDecoder()
+        return [path + ".1", path].flatMap { p -> [T] in
+            guard let data = FileManager.default.contents(atPath: p) else { return [] }
+            let lines = data.split(separator: 0x0A)
+            var all = Data("[".utf8)
+            all.reserveCapacity(data.count + 2)
+            for (i, l) in lines.enumerated() { if i > 0 { all.append(0x2C) }; all.append(l) }
+            all.append(0x5D)
+            if let fast = try? dec.decode([T].self, from: all) { return fast }
+            return lines.compactMap { try? dec.decode(T.self, from: $0) }
         }
     }
 }
