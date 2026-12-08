@@ -113,15 +113,15 @@ For terminals, scripts and agents. It lives at `/Applications/Headroom.app/Conte
 | `headroom chats` | Every open Claude chat, what it holds, and which are finished. `--close` closes the finished ones now |
 | `headroom leftovers` | Leftovers, and why each one counts as one |
 | `headroom stop <pid>` | Stop one leftover and everything it started |
-| `headroom clean` | Stop every leftover |
-| `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `--timeout S` stops a job after S seconds, `-- cmd` runs one command |
+| `headroom clean` | Stop the leftovers of the project you're in (`--all` for every one) |
+| `headroom run` | Run commands from stdin (one per line) as many at a time as fit, at the fastest batch size. `-j N` caps it, `--timeout S` stops a job after S seconds, `--expect FILE` fails a job that didn't write FILE, `--label NAME` names its logs, `-- cmd` runs one command. Unknown options are refused |
 | `headroom check 3` | Exit with 1 if less than 3 GB is free or memory is under pressure. Put it before a heavy build |
 | `headroom report` | Work done twice: heavy jobs that ran the same command on the exact same code as an earlier one, in any worktree. Then whether crowd holding solved swapping: swap episodes before and after, who was using memory when each began, how long held copies waited, and the verdict |
 | `headroom learned` | Peak memory, CPU cores, run time and speed at each batch size, for each kind of job |
 | `headroom disk` | Free disk space, what sharing saves, and the biggest repos. `share`, `adopt` and `trim` run one part now; `install` runs them on their own. See [Disk](#disk) |
 | `headroom govern` | Run the governor in a terminal instead of the app (`--watch` to only log, `--scope <pid>` for one process tree) |
 | `headroom hook install` | Connect to Claude Code (`uninstall` to remove) |
-| `--json` | Machine-readable output |
+| `--json` | Machine-readable output, for `status`, `leftovers`, `chats` and `disk status` |
 
 ## Disk
 
@@ -150,7 +150,7 @@ What it will never do:
 - **Touch a file you don't own,** or one that is locked or has an access list.
 - **Touch `.git`,** files changed in the last 24 hours, hard links, files under 64 KB, or anything outside the folders it watches.
 
-`bench/prove-disk.sh` checks each of these on throwaway files.
+`bench/prove-disk.sh` checks most of these on throwaway files: identical copies, open files, files one byte different, `.git`, recent changes, hard links and small files. Others' files, locked files and access lists are refused in the code but not yet in the proof.
 
 ## How it decides
 
@@ -168,7 +168,7 @@ What it will never do:
 
 Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `SIGCONT` on exactly those.
 
-**What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`, and the subcommand for `git`, since a 2 MB `git status` and a 1.2 GB repack aren't the same job). Its size estimate works like a peak meter: a bigger run raises it at once, and each smaller run lowers it a tenth of the way. A run cut short can't teach it a job is small, and one rare 1.2 GB `git` repack no longer marks every git command as heavy. Jobs under 32 MB aren't saved to disk. The watcher still remembers the last hour of them in memory, so a new crowd of small jobs isn't mistaken for big ones and held. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
+**What it learns.** Peak memory, CPU cores, run time, and seconds per job at each batch size, for each kind of job (the program, plus the script name for interpreters like `node` or `python`, and the subcommand for `git`, since a 2 MB `git status` and a 1.2 GB repack aren't the same job). Its size estimate works like a peak meter: a bigger run raises it at once, and each smaller run lowers it a tenth of the way. A run cut short can't teach it a job is small, and one rare 1.2 GB `git` repack no longer marks every git command as heavy. Jobs under 32 MB aren't saved to disk, except kinds that `headroom run` has timed at several batch sizes. The watcher still remembers the last hour of them in memory, so a new crowd of small jobs isn't mistaken for big ones and held. It's stored in `~/Library/Application Support/Headroom/profiles.json`, with a history of every heavy job in `history.jsonl`. Nothing leaves your Mac.
 
 **What it costs.** One check takes about half a millisecond of CPU, 10 times a second. The Claude Code hook adds about 3 ms to each command an agent runs, most of it the cost of starting any program.
 
@@ -237,7 +237,8 @@ On a quiet Mac, some checks report SKIP: when there's room for everything, there
 
 ```sh
 swift build -c release                        # builds the app and the command
-.build/release/headroom bench-tick            # cost of one governor check
+scripts/bundle.sh                             # wraps them as dist/Headroom.app
+HEADROOM_STATE_DIR=$(mktemp -d) .build/release/headroom bench-tick   # cost of one governor check (beside the running app)
 .build/release/headroom bench-report          # cost of one full memory scan
 dist/Headroom.app/Contents/MacOS/Headroom --hero --snapshot out.png   # draw the panel to an image
 ```

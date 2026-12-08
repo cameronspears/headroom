@@ -380,7 +380,7 @@ echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 fai
 ( cd "$T" && git init -q cv1 && cd cv1 && echo one > f && git add f && git -c user.name=p -c user.email=p@p commit -qm x && cd .. && git clone -q cv1 cv2 ) 
 idx=$(stat -f %m "$T/cv2/.git/index"); big='python3 -c "b=bytearray(200<<20); b[::4096]=b\"x\"*len(b[::4096]); import time; time.sleep(1)"'
 reps() { "$H" report | sed -n "s/^Repeats: \([0-9]*\) of.*/\1/p"; }; r0=$(reps)
-for d in cv1 cv2 edit; do [ $d = edit ] && { echo two > "$T/cv2/f"; echo one > "$T/cv2/f"; echo new > "$T/cv2/g"; d=cv2; }; (cd "$T/$d" && "$H" run -- "$big" >/dev/null 2>&1); done
+for d in cv1 cv2 edit; do [ $d = edit ] && { echo two > "$T/cv2/f"; echo one > "$T/cv2/f"; echo new > "$T/cv2/ç.txt"; d=cv2; }; (cd "$T/$d" && "$H" run -- "$big" >/dev/null 2>&1); done
 codes=$(grep -o '"code":"[0-9a-f]*"' "$T/history.jsonl" | tail -3 | cut -d'"' -f4 | tr '\n' ' ')
 set -- $codes
 [ "$#" = 3 ] && [ "$1" = "$2" ] && [ "$2" != "$3" ] && [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && [ "$(reps)" = "$(( ${r0:-0} + 1 ))" ] \

@@ -59,8 +59,9 @@ public final class Runner {
     /// One kqueue wakes the loop the moment a job exits or a stop signal arrives. Polling every 0.25 s left each
     /// slot idle up to a quarter second per job: 40 jobs of 0.05 s took 1.6 s instead of 0.3.
     private let kq = kqueue()
-    /// SIGQUIT (Ctrl-backslash) is left alone so it still escapes at once.
-    static let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+    /// SIGQUIT (Ctrl-backslash) still escapes at once: every job's group is killed outright and the batch exits.
+    /// Left alone, it ended the batch and left every job running (they're in their own sessions, out of the terminal's reach).
+    static let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
     /// The stop signals this batch listens for. One that was already ignored when it started (`nohup`, a shell's
     /// background job) stays ignored, for the batch and its jobs: `nohup headroom run` must outlive its terminal.
     private var heard: [Int32] = []
@@ -78,10 +79,11 @@ public final class Runner {
         self.say = say
         pending = Array(commands.indices)
         reserve = Governor.defaultReserve(MemoryStatus.read().totalBytes)
-        let runs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Headroom/runs")
+        // A private state folder (tests, proofs) gets private logs too: they used to land in the real ~/Library/Logs.
+        let runs = URL(fileURLWithPath: FastPath.logsDir).appendingPathComponent("runs")
         // The pid keeps two batches of the same name started in the same second apart: they shared a folder, and each
         // one's job-1.log overwrote the other's.
-        logDir = runs.appendingPathComponent("\(Runner.stamp(Date()))-\(self.label.filter { $0.isLetter || $0.isNumber })-\(getpid())")
+        logDir = runs.appendingPathComponent("\(Runner.stamp(Date()))-\(String(self.label.filter { $0.isLetter || $0.isNumber }.prefix(60)))-\(getpid())")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
         Runner.pruneRuns(runs)
         try? FileManager.default.createDirectory(at: Runner.batchDir, withIntermediateDirectories: true)
@@ -125,6 +127,10 @@ public final class Runner {
         say(plan())
         var lastSample = Date.distantPast, lastStatus = Date.distantPast
         while !pending.isEmpty || !running.isEmpty {
+            if stopSignal == SIGQUIT {
+                for pg in running.keys { kill(-pg, SIGKILL) }
+                failed += running.count; running.removeAll(); break
+            }
             if stopSignal != nil { stopAll(); break }
             reap()
             watchdog()
@@ -136,7 +142,8 @@ public final class Runner {
         profiles.flush()
         try? FileManager.default.removeItem(at: statusFile)
         let total = Date().timeIntervalSince(started)
-        say("finished \(done) of \(commands.count) in \(Runner.duration(total)), \(failed) failed. Logs: \(logDir.path)")
+        let notStarted = pending.count
+        say("finished \(done) of \(commands.count) in \(Runner.duration(total)), \(failed) failed\(notStarted > 0 ? ", \(notStarted) not started" : ""). Logs: \(logDir.path)")
         return Result(total: commands.count, failed: failed + pending.count, seconds: total, logDir: logDir)
     }
 
@@ -166,7 +173,7 @@ public final class Runner {
         let k = min(fastest, fits, n)
         let why = fits < min(fastest, n) ? " (memory is tight)" : ""
         let eta = estimate(sig, remaining: n, k: k).map { ", about \(Runner.duration($0))" } ?? ""
-        return "\(n) jobs (\(sig)). Learned: \(facts.joined(separator: ", ")) each. Plan: \(k) at a time\(why)\(eta)." + limitNote
+        return "\(n) job\(n == 1 ? "" : "s") (\(sig)). Learned: \(facts.joined(separator: ", ")) each. Plan: \(k) at a time\(why)\(eta)." + limitNote
     }
 
     // MARK: - Starting jobs
@@ -267,8 +274,9 @@ public final class Runner {
             explored.insert(sig)
             let untriedAbove = !speeds.keys.contains { $0 > best }
             let candidates = (untriedAbove && best > 1 ? [best * 2] : [best + 1, best - 1])
-                .filter { $0 >= 1 && remaining >= $0 && (speeds[$0]?.runs ?? 0) < 3 }
-            if let k = candidates.min(by: { (speeds[$0]?.runs ?? 0) < (speeds[$1]?.runs ?? 0) }) {
+                // Runs count jobs, not batches: one wave of 4 at a time is 4 runs. Three waves make 3 measurements.
+                .filter { $0 >= 1 && remaining >= $0 && (speeds[$0]?.runs ?? 0) < 3 * $0 }
+            if let k = candidates.min(by: { (speeds[$0]?.runs ?? 0) / $0 < (speeds[$1]?.runs ?? 0) / $1 }) {
                 exploring[sig] = (k, done)
                 say("trying \(k) at a time to see if it's faster than \(best)")
                 return k
@@ -297,6 +305,9 @@ public final class Runner {
         var defaults = sigset_t()
         sigemptyset(&defaults)
         for sig in heard { sigaddset(&defaults, sig) }
+        // The batch ignores SIGPIPE, and that was inherited: `yes | head -1` never ended and filled its log with errors.
+        sigaddset(&defaults, SIGPIPE)
+        sigaddset(&defaults, SIGQUIT)
         posix_spawnattr_setsigdefault(&attr, &defaults)
 
         var pid: pid_t = 0
@@ -328,7 +339,8 @@ public final class Runner {
     /// How long a job of this kind may run: --timeout, else 3 times its usual time and at least 2 minutes. Nil when
     /// nothing is known: a first run can't be judged, and a render that really takes an hour mustn't be killed at 10 minutes.
     func limit(_ sig: String) -> Double? {
-        timeout ?? profiles.seconds(sig).map { max(120, $0 * 3) }
+        // "job" is every command Headroom can't name, mixed together: its usual time says nothing about this one.
+        timeout ?? (sig == "job" ? nil : profiles.seconds(sig).map { max(120, $0 * 3) })
     }
 
     /// Stops jobs that run far past their limit, with everything they started: SIGTERM, then SIGKILL 5 seconds later.
@@ -386,10 +398,12 @@ public final class Runner {
                 // Without it a job that took 2 GB for a tenth of a second was learned as taking nothing.
                 var job = job
                 if job.samples == 0 { job.peak = max(job.peak, UInt64(max(0, usage.ru_maxrss))) }
-                let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded()) : 1
+                // Too quick to be sampled: judge by how many of its kind are running now (it was one of them).
+                let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded())
+                    : running.values.filter { $0.signature == job.signature }.count + 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall,
                                 command: commands[job.index], folder: FileManager.default.currentDirectoryPath)
-                profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall)
+                if job.signature != "job" { profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall) }
                 say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak)), \(usage.ru_majflt) pages read back from disk")
             } else {
                 failed += 1
@@ -524,12 +538,13 @@ public final class Runner {
             var words = step[...]
             // FOO=bar, and wrappers with their own flags and values: `nice -n 19 blender` is blender, not "-n".
             var afterWrapper = false
+            var wrapper = ""
             while let w = words.first {
                 let name = (w as NSString).lastPathComponent // /usr/bin/time is time
-                if wrappers.contains(name) { afterWrapper = true }
+                if wrappers.contains(name) { afterWrapper = true; wrapper = name }
                 else if w.contains("=") && !w.hasPrefix("-") {}
                 else if afterWrapper, w.hasPrefix("-") || w == "{}" || (w.first?.isNumber == true && w.allSatisfy({ $0.isNumber || ".smhd".contains($0) })) {
-                    if wrapperValueFlags.contains(w) { words = words.dropFirst() } // sudo -u bob, xargs -I %
+                    if wrapperValueFlags.contains(w) || ownValueFlags[wrapper]?.contains(w) == true { words = words.dropFirst() } // sudo -u bob, xargs -I %
                 }
                 else { break }
                 words = words.dropFirst()
@@ -538,16 +553,27 @@ public final class Runner {
             // Runners that fetch and run a package: `npx vitest` is vitest. Named npx, every tool shared one
             // 5-second record, and a 3-minute build was stopped as hung at 2 minutes.
             let exe = (first as NSString).lastPathComponent
-            if ["npx", "bunx", "uvx", "pipx"].contains(exe) || (["pnpm", "yarn", "bun", "uv"].contains(exe) && ["exec", "dlx", "x", "run"].contains(words.dropFirst().first ?? "")) {
+            // `pnpm run build` runs a script named build, not a program: it stays pnpm, like `npm run build`.
+            let sub = words.dropFirst().first ?? ""
+            if ["npx", "bunx", "uvx", "pipx"].contains(exe) || (["pnpm", "yarn", "bun", "uv"].contains(exe) && ["exec", "dlx", "x"].contains(sub))
+                || (["bun", "uv"].contains(exe) && sub == "run") {
                 words = words.dropFirst(["npx", "bunx", "uvx", "pipx"].contains(exe) ? 1 : 2)
-                while let w = words.first, w.hasPrefix("-") { words = words.dropFirst() }
+                while let w = words.first, w.hasPrefix("-") {
+                    words = words.dropFirst()
+                    if ["-p", "--package", "--with", "--from"].contains(w) { words = words.dropFirst() } // npx -p typescript tsc
+                }
                 guard let next = words.first else { return Governor.isJobName(exe) ? exe : nil }
                 first = next
             }
             // A shell running a one-liner is named by what the one-liner runs.
-            if ["sh", "bash", "zsh"].contains((first as NSString).lastPathComponent), words.dropFirst().first == "-c", let script = words.dropFirst(2).first {
-                let inner = signature(script, peak: peak)
-                if inner != "job" { return inner }
+            // Its flags may come first or be joined: `bash -lc "make"`, `bash -e -c "make"`.
+            if ["sh", "bash", "zsh"].contains((first as NSString).lastPathComponent) {
+                var rest = words.dropFirst()
+                while let w = rest.first, w.hasPrefix("-"), !w.hasPrefix("--"), !w.contains("c") { rest = rest.dropFirst() }
+                if let w = rest.first, w.hasPrefix("-"), !w.hasPrefix("--"), w.contains("c"), let script = rest.dropFirst().first {
+                    let inner = signature(script, peak: peak)
+                    if inner != "job" { return inner }
+                }
             }
             let sig = Governor.signature(first, Array(words))
             return Governor.isJobName(sig) ? sig : nil
@@ -563,6 +589,15 @@ public final class Runner {
         // splits the step at its & nor leaves a stray "2" or "1" behind.
         func endWord() { if inWord { if target { target = false } else { words.append(word) } }; word = ""; inWord = false }
         func endStep() { endWord(); target = false; if !words.isEmpty { steps.append(words) }; words = [] }
+        // A command substitution, `$(…)` or backticks, runs to fill in a word: `JOBS=$(sysctl -n hw.ncpu) make` is make,
+        // and was named sysctl. Its steps are dropped and the word around it carries on (`-j$(nproc)` stays one word).
+        var subs: [(steps: Int, words: [String], word: String, inWord: Bool, tick: Bool)] = [], parens: [Bool] = []
+        func open(tick: Bool) { subs.append((steps.count, words, word, inWord, tick)); words = []; word = ""; inWord = false }
+        func close() {
+            endStep()
+            let s = subs.removeLast()
+            steps.removeSubrange(s.steps...); words = s.words; word = s.word + "$"; inWord = true
+        }
         let chars = Array(command)
         var i = 0
         while i < chars.count {
@@ -582,25 +617,34 @@ public final class Runner {
                 if inWord, word.allSatisfy(\.isNumber) { word = ""; inWord = false } else { endWord() } // 2> names a file descriptor
                 while i < chars.count, "<>&|".contains(chars[i]) { i += 1 } // >>, >&, &>, >|, <<
                 target = true
-            case ";", "&", "|", "\n", "(", ")", "`": endStep()
+            case "(" where word.hasSuffix("$"): word.removeLast(); open(tick: false); parens.append(true)
+            case "(": endStep(); parens.append(false)
+            case ")": if parens.popLast() == true, !subs.isEmpty { close() } else { endStep() }
+            case "`": if subs.last?.tick == true { close() } else { open(tick: true) }
+            case ";", "&", "|", "\n": endStep()
             default: word.append(c); inWord = true
             }
         }
+        while !subs.isEmpty { close() }   // an unclosed one
         endStep()
         return steps
     }
     /// Words that run the next one: wrappers, and the shell's own `if`, `while`, `do`… (`while true; do node x; done`).
     private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", "sudo", "command",
                                                 "xargs", "timeout", "gtimeout", "taskpolicy", "arch", "stdbuf", "",
-                                                "if", "while", "until", "do", "then", "else", "elif", "!", "{"]
+                                                "if", "while", "until", "do", "then", "else", "elif", "!", "{", "eval", "builtin"]
     /// Wrapper flags that take the next word as their value.
     private static let wrapperValueFlags: Set<String> = ["-u", "-g", "-n", "-P", "-I", "-L", "-s", "-o", "-J"]
-    private static let setup: Set<String> = ["cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
+    /// Flags only one wrapper gives a value: `taskpolicy -c utility make` (a shared list would break `xargs -t`).
+    private static let ownValueFlags: [String: Set<String>] = ["taskpolicy": ["-c", "-d", "-g", "-t", "-l"],
+                                                              "timeout": ["-k"], "gtimeout": ["-k"]]
+    private static let setup: Set<String> = [":", "local", "exit", "return", "cd", "pushd", "popd", "export", "source", ".", "set", "ulimit", "umask",
                                              "echo", "printf", "true", "mkdir", "rm", "cp", "mv", "test", "[", "trap", "wait", "sleep",
                                              "for", "case", "select", "function", "done", "fi", "esac", "}"]
 
     public static func duration(_ s: Double) -> String {
-        s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"
+        let s = s.isFinite ? min(max(s, 0), 1e9) : 0   // Int() of a huge or infinite number crashed
+        return s < 60 ? String(format: "%.0fs", s) : s < 3600 ? "\(Int(s) / 60)m\(String(format: "%02d", Int(s) % 60))s"
             : "\(Int(s) / 3600)h\(String(format: "%02d", Int(s) % 3600 / 60))m"
     }
 }

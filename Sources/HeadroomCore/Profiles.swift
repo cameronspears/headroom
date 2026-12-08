@@ -92,7 +92,7 @@ public final class Profiles {
     }
 
     public func speeds(_ signature: String) -> [Int: Speed] {
-        Dictionary(uniqueKeysWithValues: (entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } })
+        Dictionary((entries[signature]?.speed ?? [:]).compactMap { k, v in Int(k).map { ($0, v) } }, uniquingKeysWith: { a, _ in a }) // "2" and "02" in a hand-edited file crashed
     }
 
     /// Records one finished job. A run cut short only nudges the size down a tenth of the way, so it can't
@@ -246,15 +246,32 @@ enum CodeVersion {
 
     /// Plumbing only: `git diff` rewrites the index when a file was edited and changed back, even with
     /// GIT_OPTIONAL_LOCKS=0. A changed file counts only if its content differs from the commit's.
+    /// Names come unquoted (core.quotePath=false): quoted, `café.txt` was never found and its edits never counted.
+    /// Changed files are hashed in one git call against the commit's own blob (from the raw diff): one call each took
+    /// 11 ms a file, and a formatter touching 2,000 files passed the 10-second limit. Links, folders and submodules
+    /// count by what they point at; hashing them stopped the whole script.
     static let script = """
         cd "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && git rev-parse HEAD || exit 1
-        git diff-index --name-only HEAD | while IFS= read -r f; do
-          if [ -e "$f" ]; then h=$(git hash-object -- "$f"); else h=deleted; fi
-          [ "$h" = "$(git rev-parse -q --verify "HEAD:$f" 2>/dev/null)" ] || printf '%s %s\\n' "$h" "$f"
+        t=$(mktemp -d) || exit 1; trap 'rm -rf "$t"' EXIT; tab=$(printf '\\t')
+        git -c core.quotePath=false diff-index HEAD | while IFS="$tab" read -r meta f; do
+          set -- $meta
+          if [ "$2" = 160000 ]; then printf 'module %s %s\\n' "$(git -C "$f" rev-parse HEAD 2>/dev/null)" "$f"
+          elif [ -L "$f" ]; then printf 'link %s %s\\n' "$(readlink "$f")" "$f"
+          elif [ -f "$f" ]; then printf '%s\\n' "$3" >> "$t/old"; printf '%s\\n' "$f" >> "$t/paths"
+          else printf 'deleted %s\\n' "$f"; fi
         done
-        u=$(git ls-files -o --exclude-standard); [ -n "$u" ] || exit 0
-        printf '%s\\n' "$u" | tr '\\n' '\\0' | xargs -0 stat -f '%z %N'
-        printf '%s\\n' "$u" | tr '\\n' '\\0' | xargs -0 stat -f '%z %N' | awk '$1 <= 1048576 { sub(/^[0-9]+ /, ""); print }' | git hash-object --stdin-paths
+        if [ -s "$t/paths" ]; then
+          git hash-object --stdin-paths < "$t/paths" > "$t/new" || exit 1
+          paste -d "$tab" "$t/old" "$t/new" "$t/paths" | awk -F "$tab" '$1 != $2 { print $2 " " $3 }'
+        fi
+        git -c core.quotePath=false ls-files -o --exclude-standard | while IFS= read -r p; do
+          if [ -L "$p" ]; then printf 'link %s %s\\n' "$(readlink "$p")" "$p"
+          elif [ -f "$p" ]; then printf '%s\\0' "$p" >> "$t/u"
+          else printf 'other %s\\n' "$p"; fi
+        done
+        [ -s "$t/u" ] || exit 0
+        xargs -0 stat -f '%z %N' -- < "$t/u"
+        xargs -0 stat -f '%z %N' -- < "$t/u" | awk '$1 <= 1048576 { sub(/^[0-9]+ /, ""); print }' | git hash-object --stdin-paths
         """
 
     /// Nil outside a git repo, or if git takes more than 10 seconds (a huge untracked build folder).

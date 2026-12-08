@@ -3,6 +3,8 @@ import HeadroomCore
 
 let args = Array(CommandLine.arguments.dropFirst())
 let json = args.contains("--json")
+let usage = "usage: headroom [status|leftovers|clean [--all]|stop <pid>|chats [--close]|check <GB>|run|govern [--watch] [--scope PID]|learned|report|disk|hook [install|uninstall]] [--json]"
+if args.first.map({ ["--help", "-h", "help"].contains($0) }) == true { print(usage); exit(0) }
 let command = args.first { !$0.hasPrefix("-") } ?? "status"
 let s = MemoryStatus.read()
 var cachedReport: Report?
@@ -34,8 +36,8 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
         lines.append("Memory is tight on this Mac: \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Avoid starting new heavy processes; finish or stop running ones first.")
     }
     for p in heavy.prefix(3) {
-        let fit = max(1, Int(spare / max(p.peak, 1)))
-        lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. About \(fit) can run at once right now.")
+        let fit = Int(spare / max(p.peak, 1))
+        lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. " + (fit == 0 ? "None fit right now: wait for others to finish." : "About \(fit) can run at once right now."))
     }
     // No advice to use `headroom run` for parallel launches: the watcher now holds crowds on its own,
     // and in a week of logs only 3 of the 15 sessions told about it ever used it.
@@ -99,14 +101,23 @@ case "chats":
     if !done.isEmpty { print("\n\(done.count) finished chats holding \(formatBytes(done.reduce(0) { $0 + $1.bytes })). They reopen when you click them. Run `headroom chats --close` to close them now.") }
 
 case "clean":
-    let freed = stop(report.leftovers.flatMap(\.procs))
-    print(report.leftovers.isEmpty ? "Nothing to clean." : "Stopped \(report.leftovers.count) leftovers, freed \(formatBytes(freed)).")
+    // Only this project's leftovers, unless --all: agents are told to run `headroom clean` for theirs, and it stopped
+    // every leftover on the Mac, including another agent's dev server started with nohup.
+    // "This project": a leftover working in this folder or below it, or in a folder this one is inside (not home or /).
+    let here = FileManager.default.currentDirectoryPath, home = NSHomeDirectory()
+    func ours(_ d: String) -> Bool { d == here || d.hasPrefix(here + "/") || (d != home && d != "/" && here.hasPrefix(d + "/")) }
+    let mine = args.contains("--all") ? report.leftovers : report.leftovers.filter { $0.procs.contains { $0.cwd.map(ours) ?? false } }
+    let others = report.leftovers.count - mine.count
+    let freed = stop(mine.flatMap(\.procs))
+    let note = others > 0 ? " \(others) more in other projects: see `headroom leftovers`, then `headroom stop <pid>` or `headroom clean --all`." : ""
+    print((mine.isEmpty ? "Nothing to clean here." : "Stopped \(mine.count) leftover\(mine.count == 1 ? "" : "s"), freed \(formatBytes(freed)).") + note)
 
 case "stop":
     // Stop one leftover (and what it started) by pid.
     let pids = Set(args.dropFirst().compactMap { Int32($0) })
     let picked = report.leftovers.filter { pids.contains($0.id) }
-    print(picked.isEmpty ? "No leftover with that pid." : "Freed \(formatBytes(stop(picked.flatMap(\.procs)))).")
+    guard !picked.isEmpty else { print("No leftover with that pid. `headroom leftovers` lists them."); exit(1) }
+    print("Freed \(formatBytes(stop(picked.flatMap(\.procs)))).")
 
 case "govern":
     // Run the governor in this terminal (the menu bar app runs the same thing in the background).
@@ -155,10 +166,12 @@ case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""
     var hooks = settings["hooks"] as? [String: Any] ?? [:]
     guard hooks["PreToolUse"] == nil || hooks["PreToolUse"] is [[String: Any]] else { refuse("its \"PreToolUse\" hooks aren't in the form Claude Code uses.") }
     var pre = (hooks["PreToolUse"] as? [[String: Any]] ?? []).filter { entry in
-        !((entry["hooks"] as? [[String: Any]]) ?? []).contains { ($0["command"] as? String)?.hasSuffix("headroom hook") == true }
+        !((entry["hooks"] as? [[String: Any]]) ?? []).contains { c in
+            ["headroom hook", "headroom' hook"].contains { (c["command"] as? String)?.hasSuffix($0) == true }
+        }
     }
     if args.dropFirst().first == "install" {
-        pre.append(["matcher": "Bash", "hooks": [["type": "command", "command": "\(me) hook", "timeout": 5]]])
+        pre.append(["matcher": "Bash", "hooks": [["type": "command", "command": "\(shellQuote(me)) hook", "timeout": 5]]])
     }
     hooks["PreToolUse"] = pre.isEmpty ? nil : pre
     settings["hooks"] = hooks.isEmpty ? nil : hooks
@@ -169,7 +182,8 @@ case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""
     }
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     // In one step, so a crash halfway can't leave half a file.
-    try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes]).write(to: url, options: .atomic)
+    do { try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes]).write(to: url, options: .atomic) }
+    catch { print("Couldn't write \(url.path): \(error.localizedDescription). Nothing was changed."); exit(1) }
     print(args.dropFirst().first == "install"
           ? "Hook added to ~/.claude/settings.json (backup: settings.json.before-headroom). New Claude Code sessions pick it up."
           : "Hook removed from ~/.claude/settings.json (backup: settings.json.before-headroom).")
@@ -241,6 +255,7 @@ case "disk":
         print("Disk care is off. Files already stored once stay that way; nothing else changes.")
     default:
         print("usage: headroom disk [status|share [--dry-run]|adopt|trim|watch <folder>...|install|uninstall] [--json]")
+        exit(2)
     }
 
 case "report":
@@ -251,9 +266,14 @@ case "report":
     let all = Measure.read("episodes.jsonl")
     let decisions = Measure.decode(Decision.self, Measure.dir.appendingPathComponent("decisions.jsonl").path).filter { $0.v == 2 }
     let before = all.filter { $0["v"] == nil }, after = all.filter { $0["v"] as? Int == 2 }
+    // From the first episode to the end of that period: now for "after", the first "after" record for "before". Ending
+    // at the last episode made quiet weeks count as no time at all ("48 a day over 0.0 days", never final).
+    let switchAt = after.compactMap { $0["at"] as? Double }.min()
     func days(_ e: [[String: Any]]) -> Double {
         let t = e.compactMap { $0["at"] as? Double }
-        return max((t.max() ?? 0) - (t.min() ?? 0), 3600) / 86400
+        guard let first = t.min() else { return 1 / 24 }
+        let end = e.first?["v"] as? Int == 2 ? Date().timeIntervalSince1970 : (switchAt ?? t.max()!)
+        return max(end - first, 3600) / 86400
     }
     func line(_ name: String, _ e: [[String: Any]]) {
         let d = days(e), mb = e.compactMap { $0["mb"] as? Int }.reduce(0, +)
@@ -331,7 +351,9 @@ case "bench-name":
 
 case "bench-tick":
     // CPU spent per watcher tick, ticking every 0.1 s like the app (back-to-back ticks hide the real cost).
-    guard let gov = Governor() else { exit(1) }
+    guard let gov = Governor() else {
+        print("Another watcher (usually the Headroom app) is running. Measure beside it with HEADROOM_STATE_DIR=$(mktemp -d) headroom bench-tick"); exit(1)
+    }
     gov.mode = .watch   // measures; never holds anything (it ran beside the real watcher, and exits without letting go)
     gov.tick()
     FileHandle.standardError.write("watching \(gov.jobs.count) agent processes\n".data(using: .utf8)!)
@@ -361,32 +383,49 @@ case "run":
             if flag == "--label" { label = args[i] } else { expect = (args[i] as NSString).expandingTildeInPath }
         case "--timeout":
             i += 1
-            guard i < args.count, let t = Double(args[i]), t > 0 else { print("--timeout needs a number of seconds, like --timeout 600"); exit(2) }
+            guard i < args.count, let t = Double(args[i]), t.isFinite, t > 0, t <= 30 * 86400 else { print("--timeout needs a number of seconds up to 30 days, like --timeout 600"); exit(2) }
             timeout = t
         case "--":
             // One word is a shell command as written (`-- "make -j8 && make test"`). Several are a program and its
             // arguments, kept exactly: joined bare, `-- printf '[%s]' "my file.blend"` split the file name in two.
             let rest = Array(args[(i + 1)...])
             commands = [rest.count == 1 ? rest[0] : rest.map(shellQuote).joined(separator: " ")]; i = args.count
-        default: break
+        default:
+            // Ignored, `--timeout=1` ran with no limit and `headroom run make test` waited on stdin forever.
+            print("Unknown option \"\(args[i])\". Put the command after --, like: headroom run -- make test"); exit(2)
         }
         i += 1
     }
     if commands.isEmpty || commands == [""] {
-        commands = (readLine(strippingNewline: true).map { [$0] } ?? [])
-        while let line = readLine(strippingNewline: true) { commands.append(line) }
-        commands = commands.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        // As bytes: a NUL cut a command short, and bytes that aren't UTF-8 reached the job changed.
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            print("The commands must be plain text (UTF-8, no NUL bytes)."); exit(2)
+        }
+        commands = text.split(omittingEmptySubsequences: true) { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
     }
     guard !commands.isEmpty else {
         print("usage: printf '%s\\n' 'cmd 1' 'cmd 2' | headroom run [-j N] [--timeout SECONDS] [--expect FILE] [--label NAME]\n       headroom run -- cmd args")
         exit(2)
     }
-    let runner = Runner(commands: commands, maxParallel: cap, label: label, timeout: timeout, expect: expect) { print("headroom: " + $0); fflush(stdout) }
-    exit(runner.run().failed == 0 ? 0 : 1)
+    // Lines go out on their own queue, so a reader that stops reading can't freeze the batch (a blocked write held the
+    // loop, and the admission lock, until SIGKILL). Past 1000 waiting lines, more are dropped.
+    let out = DispatchQueue(label: "say"), backlog = NSLock(), drained = DispatchGroup()
+    var waiting = 0
+    func say(_ line: String) {
+        backlog.lock(); defer { backlog.unlock() }
+        guard waiting < 1000 else { return }
+        waiting += 1; drained.enter()
+        out.async { print("headroom: " + line); fflush(stdout); backlog.lock(); waiting -= 1; backlog.unlock(); drained.leave() }
+    }
+    let result = Runner(commands: commands, maxParallel: cap, label: label, timeout: timeout, expect: expect, say: say).run()
+    _ = drained.wait(timeout: .now() + 2)
+    exit(result.failed == 0 ? 0 : 1)
 
 case "learned":
-    let all = Profiles().all
-    if all.isEmpty { print("Nothing learned yet. Headroom learns each job's peak memory as agent jobs finish.") }
+    let all = Profiles().all.filter { $0.peak >= 100 << 20 }
+    if all.isEmpty { print("Nothing of 100 MB or more learned yet. Headroom learns each job's peak memory as agent jobs finish.") }
     let profiles = Profiles()
     for p in all where p.peak >= 100 << 20 {
         let cpu = p.cores.map { String(format: ", %.1f cores", $0) } ?? ""
@@ -401,11 +440,17 @@ case "learned":
 
 case "check":
     // For scripts and agents: `headroom check 3` fails if less than 3 GB is free to use.
-    let needGB = Double(args.dropFirst().first { Double($0) != nil } ?? "2") ?? 2
+    // A word like "3GB" was skipped and the default 2 checked instead, so `check 12GB` said ok with 9 GB free.
+    let given = args.dropFirst().first { !$0.hasPrefix("--") }
+    guard let needGB = given.map(Double.init) ?? 2, needGB.isFinite, needGB >= 0 else {
+        print("check needs a number of gigabytes, like headroom check 3"); exit(2)
+    }
     let ok = Double(s.availableBytes) / 1_073_741_824 >= needGB && s.pressure == .normal
     print(ok ? "ok: \(formatBytes(s.availableBytes)) free" : "low: \(formatBytes(s.availableBytes)) free, pressure \(s.pressure.rawValue)")
     exit(ok ? 0 : 1)
 
 default:
-    print("usage: headroom [status|leftovers|clean|stop <pid>|check <GB>|run|govern [--watch]|learned|report|disk|hook [install|uninstall]] [--json]")
+    // A typo must not pass: `headroom chek 3 && make` ran make.
+    FileHandle.standardError.write("Unknown command \"\(command)\".\n\(usage)\n".data(using: .utf8)!)
+    exit(2)
 }
