@@ -8,7 +8,7 @@ func snapshotIfAsked(_ model: Model) {
     if let i = args.firstIndex(of: "--scope"), i + 1 < args.count { model.governor?.scope = Int32(args[i + 1]) }
     if args.contains("--enforce") { model.savesSettings = false; model.enforcing = true }
     guard let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count else { return }
-    let delay = args.firstIndex(of: "--delay").flatMap { Double(args[$0 + 1]) } ?? 0
+    let delay = args.firstIndex(of: "--delay").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 0
     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { render(model, to: args[i + 1]) }
 }
 

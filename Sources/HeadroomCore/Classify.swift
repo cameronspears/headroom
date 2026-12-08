@@ -52,6 +52,8 @@ enum Classify {
             // No marker: a folder deep in home is still the best guess, but not ~/Library internals.
             if result == nil, !cwd.hasPrefix(home + "/Library/") || cwd.contains("scratch-workspaces") { result = cwd }
         }
+        // Capped like the other caches: the app runs for weeks, and every folder any process ever worked in was kept.
+        if rootCache.count > 5000 { rootCache.removeAll() }
         rootCache[cwd] = result
         return result
     }

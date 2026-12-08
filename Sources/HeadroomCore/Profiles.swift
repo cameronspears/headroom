@@ -238,6 +238,8 @@ public final class Profiles {
 /// The exact code a job ran on, as one short key: the commit, plus every uncommitted change and new file.
 /// The same code in two worktrees gets the same key, so work repeated across agents shows up as a repeat.
 /// Only reads: git is told not to refresh its index, so it never takes a lock another agent's git is waiting on.
+/// New files are read only up to 1 MB each; bigger ones count by name and size. Code is small, and reading every
+/// render a batch had written so far, after each job, made the work grow with the square of the batch.
 enum CodeVersion {
     static func hash(_ s: String) -> String { hash(Data(s.utf8)) }
     static func hash(_ d: Data) -> String { SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined() }
@@ -251,7 +253,8 @@ enum CodeVersion {
           [ "$h" = "$(git rev-parse -q --verify "HEAD:$f" 2>/dev/null)" ] || printf '%s %s\\n' "$h" "$f"
         done
         u=$(git ls-files -o --exclude-standard); [ -n "$u" ] || exit 0
-        printf '%s\\n' "$u"; printf '%s\\n' "$u" | git hash-object --stdin-paths
+        printf '%s\\n' "$u" | tr '\\n' '\\0' | xargs -0 stat -f '%z %N'
+        printf '%s\\n' "$u" | tr '\\n' '\\0' | xargs -0 stat -f '%z %N' | awk '$1 <= 1048576 { sub(/^[0-9]+ /, ""); print }' | git hash-object --stdin-paths
         """
 
     /// Nil outside a git repo, or if git takes more than 10 seconds (a huge untracked build folder).
