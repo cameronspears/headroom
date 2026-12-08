@@ -16,7 +16,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 ## What it does
 
 - **Shows what's really using memory.** One number for how much is truly free, and a map of your whole 16 GB: apps, agent jobs, squeezed and free. Memory is grouped by project and app, not as 40 rows called `node`. Each Claude chat is listed by the name you gave it, with everything it started counted in, so you can see which chat to close.
-- **Closes finished chats.** A Claude chat keeps about 200 MB after its work is done, and chats pile up: one 16 GB Mac had 31 finished chats holding 6.7 GB, idle for 11 to 27 hours. Headroom closes a chat 30 minutes after it finishes, if nothing it started is still running. The Claude app reopens it, history and all, the moment you click it. Chats in a terminal are never closed, since nothing would reopen them.
+- **Closes finished chats.** A Claude chat keeps about 200 MB after its work is done, and chats pile up: one 16 GB Mac had 31 finished chats holding 6.7 GB, idle for 11 to 27 hours. Headroom closes a chat 30 minutes after it finishes, if nothing it started is still running and no background agent of it has written anything in that time. The Claude app reopens it, history and all, the moment you click it. Chats in a terminal are never closed, since nothing would reopen them.
 - **Runs batches the smart way.** `headroom run` takes a list of commands and starts each one only when there's room. Nothing has to be paused, so nothing swaps.
 - **Finds the fastest batch size.** It records how long jobs take at each batch size and picks the fastest. Running 8 renders at once is often slower than 2 or 3, even with memory to spare, because they fight over the chip.
 - **Learns each kind of job.** After one run it knows Blender needs about 3 GB, so next time it lets in exactly as many as fit, before anything overshoots.
@@ -178,7 +178,7 @@ Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `S
 - **Hold your own sessions or their tool calls.** Claude waits on each tool call, so those are never part of a crowd.
 - **Freeze an agent mid-task.** Agents in a crowd wait only at birth, before they've started talking to anyone.
 - **Leave anything frozen.** Quitting, turning off crowd holding, or a crash releases every waiting job. On restart, Headroom releases anything a crashed copy left paused. If jobs are waiting when you choose Quit, it asks first, because releasing them all at once can itself cause swapping.
-- **Close a chat that's working or still has something running.** Only chats whose last turn ended 30 minutes ago, with no background task, watcher or dev server left under them, and only chats the Claude app can reopen.
+- **Close a chat that's working or still has something running.** Only chats whose last turn ended 30 minutes ago and whose transcript (subagents included) has been quiet as long, with no background task, watcher or dev server left under them, and only chats the Claude app can reopen.
 - **Touch apps you opened, or other users' processes.** No admin rights, no kernel extensions.
 
 ## Proof

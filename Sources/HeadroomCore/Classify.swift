@@ -74,12 +74,43 @@ enum Classify {
             let folder = (d["cwd"] as? String).flatMap(projectRoot).map(projectName)
             let name = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled chat" + (folder.map { " in " + $0 } ?? "")
             // "idle" means its last turn ended. "busy" and "waiting" (on you) are never idle.
-            let idle = d["status"] as? String == "idle" ? (d["statusUpdatedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } : nil
+            // The idle clock starts at the latest of: the status change, this process starting, and the last
+            // write to its transcript or its subagents' (background agents keep writing while it says "idle").
+            var idle = d["status"] as? String == "idle" ? (d["statusUpdatedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } : nil
+            if let since = idle {
+                idle = max(since, p.started, lastWrite(cwd: d["cwd"] as? String, id: d["sessionId"] as? String) ?? .distantPast)
+            }
             // Only the Claude app reopens a closed chat by itself when you click it or send to it.
             // A chat in a terminal would just be gone.
             out[pid] = Chat(name: name, idleSince: idle, reopens: d["entrypoint"] as? String == "claude-desktop")
         }
         return out
+    }
+
+    /// When Claude last wrote to a chat's transcript (projects/<folder with every non-letter as "-">/<id>.jsonl)
+    /// or to anything under its <id>/ folder, where subagents keep their own transcripts.
+    static func lastWrite(cwd: String?, id: String?) -> Date? {
+        guard let id, !id.isEmpty, !id.contains("/") else { return nil }
+        let projects = home + "/.claude/projects/"
+        var dirs: [String] = []
+        if let cwd { dirs.append(projects + String(cwd.map { $0.isLetter && $0.isASCII || $0.isNumber && $0.isASCII ? $0 : "-" })) }
+        let fm = FileManager.default
+        if dirs.isEmpty || !fm.fileExists(atPath: dirs[0] + "/" + id + ".jsonl") { // folder named another way: find it
+            dirs = ((try? fm.contentsOfDirectory(atPath: projects)) ?? []).map { projects + $0 }
+                .filter { fm.fileExists(atPath: $0 + "/" + id + ".jsonl") }
+        }
+        var latest: Date? = nil
+        func see(_ path: String) {
+            if let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date { latest = max(latest ?? m, m) }
+        }
+        for dir in dirs {
+            see(dir + "/" + id + ".jsonl")
+            let sub = dir + "/" + id
+            guard let walk = fm.enumerator(atPath: sub) else { continue }
+            see(sub)
+            while let rel = walk.nextObject() as? String { see(sub + "/" + rel) }
+        }
+        return latest
     }
 
     static func projectName(_ root: String) -> String {

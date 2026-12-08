@@ -16,7 +16,7 @@ public struct SessionUse: Codable, Identifiable {
     public let bytes: UInt64
     public let processes: Int
     public let proc: Proc // the session's own process
-    /// When it finished: its last turn ended, nothing it started is still running (no background task,
+    /// When it finished: its last turn ended, its transcript (and its subagents') went quiet, nothing it started is still running (no background task,
     /// watcher or dev server), and it's a Claude app chat, which reopens by itself when you click it.
     /// Nil while it's working, waiting on you, has work running, or couldn't come back.
     public let finishedSince: Date?
@@ -56,6 +56,12 @@ public struct Report: Codable {
     public let leftovers: [Leftover]
     /// Claude chats by memory held, biggest first.
     public let sessions: [SessionUse]
+
+    /// Only a real "no such file" counts as deleted: a folder we may not look into, or one on a slow disk, is not.
+    static func gone(_ path: String) -> Bool {
+        var st = stat()
+        return stat(path, &st) != 0 && errno == ENOENT
+    }
 
     public static func take() -> Report {
         let procs = Proc.snapshot()
@@ -124,7 +130,7 @@ public struct Report: Codable {
         var found: [Leftover] = []
         for p in procs where !Classify.isAppBundled(p) && Classify.isDevRuntime(p) {
             let reason: String
-            if let cwd = p.cwd, cwd != "/", !FileManager.default.fileExists(atPath: cwd) {
+            if let cwd = p.cwd, cwd != "/", Self.gone(cwd) {
                 reason = "Its folder was deleted"
             } else if p.ppid == 1, !p.isLaunchdService {
                 reason = "Whatever started it has closed"

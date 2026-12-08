@@ -23,12 +23,20 @@ final class Model {
     /// never left frozen. Turning it off stops Headroom, which lets every waiting job go first.
     var launchAtLogin = LoginAgent.isInstalled {
         didSet {
-            guard launchAtLogin else { LoginAgent.uninstall(); return }
-            // launchd's copy takes over (it waits for this one to go), so a crash from now on is restarted.
-            // A copy you opened yourself is never restarted by launchd.
-            if (try? LoginAgent.install()) != nil, !LoginAgent.startedByLaunchd { NSApp.terminate(nil) }
+            // Off the main thread: launchctl can take seconds, and stopping launchd's own copy sends it SIGTERM,
+            // which the main thread must be free to handle (let every job go, then exit). One at a time, in order.
+            let on = launchAtLogin
+            Self.loginQueue.async {
+                guard on else { LoginAgent.uninstall(); return }
+                // launchd's copy takes over (it waits for this one to go), so a crash from now on is restarted.
+                // A copy you opened yourself is never restarted by launchd.
+                if (try? LoginAgent.install()) != nil, !LoginAgent.startedByLaunchd {
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                }
+            }
         }
     }
+    private static let loginQueue = DispatchQueue(label: "dev.headroom.login")
     var popoverOpen = false { didSet { if popoverOpen { refresh() } } }
 
     /// The governor: holds crowds back so the Mac never swaps. nil while another copy (an older Headroom

@@ -43,10 +43,11 @@ enum LoginAgent {
     static func kickstart() -> Bool { launchctl("kickstart", "gui/\(getuid())/\(label)") == 0 }
 
     /// Stops the running copy (which releases any waiting jobs as it exits) and removes the agent.
+    /// The file goes first: stopping launchd's copy may end this very process.
     static func uninstall() {
         removeOldRegistration()
-        launchctl("bootout", "gui/\(getuid())/\(label)")
         try? FileManager.default.removeItem(at: plist)
+        launchctl("bootout", "gui/\(getuid())/\(label)")
     }
 
     /// Earlier builds registered through SMAppService; clear that so there's never a second copy.
