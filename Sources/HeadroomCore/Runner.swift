@@ -178,9 +178,10 @@ public final class Runner {
         let now = Date()
         if let last = lastSwapouts, status.swapouts > last + 64 { brakeUntil = now.addingTimeInterval(3) }
         lastSwapouts = status.swapouts
-        // A batch with nothing running still starts one: swapping caused by other apps can go on for minutes, and the
-        // brake, renewed on every look, stopped the batch for all of it. The watcher lets a lone copy go the same way.
-        guard now > brakeUntil || running.isEmpty else { return false }
+        // A batch with nothing running still starts one (only one): swapping caused by other apps can go on for minutes,
+        // and the brake, renewed on every look, stopped the batch for all of it. The watcher lets a lone copy go the same way.
+        let braking = now <= brakeUntil
+        guard !braking || running.isEmpty else { return false }
 
         // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
         // the cost onto them. Count what was squeezed since this wave began or a minute ago, whichever is later
@@ -230,6 +231,7 @@ public final class Runner {
             pending.removeFirst()
             room -= need
             started = true
+            if braking { break }
         }
         return started
     }
@@ -576,7 +578,7 @@ public final class Runner {
             case "\\": escaped = true
             case "'", "\"": quote = c; inWord = true
             case " ", "\t": endWord()
-            case ">", "<", "&" where c != "&" || next == ">":
+            case _ where c == ">" || c == "<" || (c == "&" && next == ">"):
                 if inWord, word.allSatisfy(\.isNumber) { word = ""; inWord = false } else { endWord() } // 2> names a file descriptor
                 while i < chars.count, "<>&|".contains(chars[i]) { i += 1 } // >>, >&, &>, >|, <<
                 target = true

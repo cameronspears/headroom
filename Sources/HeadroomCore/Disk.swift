@@ -120,7 +120,9 @@ public enum Disk {
 
     /// Only one disk job at a time. Returns nil if another is running.
     static func lock() -> Int32? {
-        let fd = open(Governor.stateDir.appendingPathComponent("disk.lock").path, O_CREAT | O_RDWR, 0o644)
+        // Not passed on to programs a disk job starts: trim runs your login shell, and an agent it starts (gpg-agent,
+        // ssh-agent) would hold the lock until logout, refusing every disk job.
+        let fd = open(Governor.stateDir.appendingPathComponent("disk.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return nil }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 { close(fd); return nil }
         return fd
@@ -569,7 +571,8 @@ public enum Disk {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+        // Nothing but 0, 1 and 2 passed on (opened above), so no lock or log of ours outlives the command.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
         let cargs = argv.map { strdup($0) } + [nil]
         defer { cargs.forEach { free($0) } }
         var pid: pid_t = 0

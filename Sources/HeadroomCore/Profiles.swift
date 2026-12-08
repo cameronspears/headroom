@@ -58,13 +58,16 @@ public final class Profiles {
         init(from decoder: Decoder) throws { entry = try? Entry(from: decoder) }
     }
 
-    private static func read(_ url: URL) -> [String: Entry] {
+    /// What's on disk. `setAside` (only while holding the profiles lock) keeps a file that isn't JSON at all (edited by
+    /// hand, say) under a name of its own instead of letting the save replace it: read as empty, the save would have
+    /// replaced everything learned with this process's few changes.
+    private static func read(_ url: URL, setAside: Bool = false) -> [String: Entry] {
         guard let data = FileManager.default.contents(atPath: url.path) else { return [:] }
-        // A file that isn't JSON at all (edited by hand, say) is kept aside rather than saved over: read as empty, the
-        // next save would have replaced everything learned with this process's few changes.
         guard let lenient = try? JSONDecoder().decode([String: Lenient].self, from: data) else {
-            let aside = url.deletingPathExtension().appendingPathExtension("unreadable.json")
-            if rename(url.path, aside.path) == 0 { Governor.appendLog("Couldn't read what Headroom had learned, so it was kept as \(aside.lastPathComponent) and learning starts over.") }
+            if setAside {
+                let aside = url.deletingPathExtension().appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970)).json")
+                if rename(url.path, aside.path) == 0 { Governor.appendLog("Couldn't read what Headroom had learned, so it was kept as \(aside.lastPathComponent) and learning starts over.") }
+            }
             return [:]
         }
         var all = lenient.compactMapValues(\.entry)
@@ -193,7 +196,7 @@ public final class Profiles {
             usleep(20_000)
         }
         defer { flock(fd, LOCK_UN) }
-        var merged = Self.read(file).filter { Self.keep($0.value) }
+        var merged = Self.read(file, setAside: true).filter { Self.keep($0.value) }
         for (key, apply) in pending { apply(&merged[key]) }
         guard (try? JSONEncoder().encode(merged).write(to: file, options: .atomic)) != nil else { return }
         entries = merged

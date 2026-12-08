@@ -162,6 +162,8 @@ public final class Governor {
         bursts[ppid] = (max(b?.last ?? 0, started), id)
         return "\(ppid) \(id)"
     }
+    /// When a copy that had waited 10 minutes was last let in without room.
+    private var lastLongWait = Date.distantPast
     /// When each crowd last let a copy in. One that hasn't for a minute, while there is some room, lets its oldest in.
     private var lastProgress: [String: Date] = [:]
     private let lockFD: Int32
@@ -489,7 +491,10 @@ public final class Governor {
             // started with its tests) kept the rest frozen for as long as memory stayed short. Still one a minute, and
             // not while the Mac is writing to swap.
             let waited = now.timeIntervalSince1970 - j.started
-            let longWait = waited >= 600 && !braking
+            // One such copy a minute across all crowds, not one per crowd: 8 crowds held at once would let 8 go together.
+            // And never one known to need 1 GB or more than is really free.
+            let longWait = waited >= 600 && !braking && now.timeIntervalSince(lastLongWait) > 60
+                && (n < Self.bigBytes || n <= reallyFree())
             let stuck = (room > 0 || longWait) && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
             // Only on the word of copies that have finished: a running copy that looks settled at 9 MB may be about
@@ -505,6 +510,7 @@ public final class Governor {
                     resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes || (!alone && room <= 0) ? "it waited 10 minutes, so it goes"
                         : alone ? "nothing else in its group is running" : "its group let nothing in for a minute, so one goes")
                 }
+                if !fits, !alone, room <= 0 { lastLongWait = now }
                 lastProgress[j.crowd!] = now
                 jobs[j.pid]?.seen = true
                 runningIn[j.crowd!]! += 1

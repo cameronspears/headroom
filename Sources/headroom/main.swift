@@ -242,7 +242,7 @@ case "disk":
 case "report":
     // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
     // Only the fields the report uses, decoded in one pass: the decisions log holds tens of thousands of lines.
-    struct Decision: Decodable { let v: Int?; let kind: String?; let waited_s: Int?; let lived_s: Int?; let peak_mb: Int? }
+    struct Decision: Decodable { let v: Int?; let kind: String?; let waited_s: Int? }
     struct Heavy: Decodable { let cmd: String?; let code: String?; let ran: Double? }
     let all = Measure.read("episodes.jsonl")
     let decisions = Measure.decode(Decision.self, Measure.dir.appendingPathComponent("decisions.jsonl").path).filter { $0.v == 2 }
@@ -296,11 +296,11 @@ case "report":
             print("    \(n): \(t) of \(after.count) times, up to \(formatBytes(UInt64(chatMB[n]!) << 20))")
         }
     }
-    let holds = decisions.filter { $0.kind == "hold" }, pauses = decisions.filter { $0.kind == "pause" }
+    let holds = decisions.filter { $0.kind == "hold" }
     let waited = holds.compactMap(\.waited_s)
     print("  Crowd copies held at birth: \(holds.count), waiting \(waited.isEmpty ? 0 : waited.reduce(0, +) / waited.count)s on average, \(waited.max() ?? 0)s at most.")
-    let wrong = pauses.filter { ($0.lived_s ?? 0) < 120 || ($0.peak_mb ?? 0) < 512 }
-    if !pauses.isEmpty { print("  Safety net: removed on 2 Dec 2026 by the rule above, after \(wrong.count) of its \(pauses.count) mid-run pauses were wrong calls.") }
+    // Settled for good: the safety net is gone, and the pauses it made drop out of the capped log, so the result is kept here.
+    print("  Safety net: removed on 2 Dec 2026 by the rule above, after 13 of its 14 mid-run pauses were wrong calls.")
     print("")
 
     let bDay = Double(before.compactMap { $0["mb"] as? Int }.reduce(0, +)) / days(before)
