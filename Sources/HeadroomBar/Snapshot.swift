@@ -2,14 +2,16 @@ import AppKit
 import SwiftUI
 
 /// `Headroom --snapshot out.png` draws the panel to an image and quits. Used to check the UI without clicking.
+/// The copy that draws is never live: it holds no jobs and changes no settings.
 @MainActor
 func snapshotIfAsked(_ model: Model) {
     let args = CommandLine.arguments
-    if let i = args.firstIndex(of: "--scope"), i + 1 < args.count { model.governor?.scope = Int32(args[i + 1]) }
-    if args.contains("--enforce") { model.savesSettings = false; model.enforcing = true }
     guard let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count else { return }
-    let delay = args.firstIndex(of: "--delay").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 0
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { render(model, to: args[i + 1]) }
+    if args.contains("--enforce") { model.enforcing = true }
+    Task {
+        await model.refresh().value // batches are only read by a refresh
+        render(model, to: args[i + 1])
+    }
 }
 
 @MainActor
@@ -28,13 +30,24 @@ private func render(_ model: Model, to path: String) {
     if let i = args.firstIndex(of: "--appearance"), i + 1 < args.count {
         host.appearance = NSAppearance(named: args[i + 1] == "dark" ? .darkAqua : .aqua)
     }
-    host.frame.size = host.fittingSize
-    let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = host
+    // Two passes: the panel measures its scrolling middle after the first layout, then settles to its real height.
+    for _ in 0..<2 {
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    }
+    host.frame.size = host.fittingSize
     host.layoutSubtreeIfNeeded()
-    let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+    guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { fail("Could not draw the panel.") }
     host.cacheDisplay(in: host.bounds, to: rep)
-    try? rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
-    model.governor?.resumeAll(reason: "snapshot done")
+    guard let png = rep.representation(using: .png, properties: [:]) else { fail("Could not make a PNG.") }
+    do { try png.write(to: URL(fileURLWithPath: path)) } catch { fail("Could not save \(path): \(error.localizedDescription)") }
     exit(0)
+}
+
+private func fail(_ why: String) -> Never {
+    FileHandle.standardError.write(Data((why + "\n").utf8))
+    exit(1)
 }

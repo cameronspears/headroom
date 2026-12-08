@@ -15,8 +15,15 @@ enum LoginAgent {
     static var isInstalled: Bool { FileManager.default.fileExists(atPath: plist.path) }
 
     static func install() throws {
+        // launchd starts this exact path at every login. A copy run from a download, a build folder or a temporary
+        // place macOS made for it (App Translocation) would leave launchd pointing at nothing.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard let executable = Bundle.main.executablePath,
+              executable.hasPrefix("/Applications/") || executable.hasPrefix(home + "/Applications/") else {
+            throw NSError(domain: "Headroom", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                "Move Headroom into your Applications folder, open it from there, then turn this on again."])
+        }
         removeOldRegistration()
-        let executable = Bundle.main.executablePath ?? "/Applications/Headroom.app/Contents/MacOS/Headroom"
         let spec: [String: Any] = [
             "Label": label,
             "ProgramArguments": [executable],

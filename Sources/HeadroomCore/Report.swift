@@ -76,12 +76,13 @@ public struct Report: Codable {
 
         // A dev process belongs to the project its working folder is in. Helpers that run
         // from "/" (test browsers, some servers) inherit the project of whoever started them.
-        func project(_ p: Proc) -> String? {
+        // The list isn't read in one instant, so a reused pid can make a parent loop: every walk up stops after 64 steps.
+        func project(_ p: Proc, _ depth: Int = 0) -> String? {
             if let hit = projectCache[p.pid] { return hit }
             var result: String? = nil
-            if !Classify.isAppBundled(p) {
+            if !Classify.isAppBundled(p), depth < Self.maxDepth {
                 if let cwd = p.cwd, let root = Classify.projectRoot(cwd) { result = root }
-                else if let parent = byPid[p.ppid], parent.pid > 1 { result = project(parent) }
+                else if let parent = byPid[p.ppid], parent.pid > 1 { result = project(parent, depth + 1) }
             }
             projectCache[p.pid] = result
             return result
@@ -89,9 +90,10 @@ public struct Report: Codable {
 
         let chats = Classify.chats(byPid)
         var sessionCache: [Int32: Int32?] = [:]
-        func session(_ p: Proc) -> Int32? { // the pid of the chat that started it
+        func session(_ p: Proc, _ depth: Int = 0) -> Int32? { // the pid of the chat that started it
             if let hit = sessionCache[p.pid] { return hit }
-            let result = chats[p.pid] != nil ? p.pid : p.ppid > 1 ? byPid[p.ppid].flatMap(session) : nil
+            let result = chats[p.pid] != nil ? p.pid
+                : p.ppid > 1 && depth < Self.maxDepth ? byPid[p.ppid].flatMap { session($0, depth + 1) } : nil
             sessionCache[p.pid] = result
             return result
         }
@@ -125,8 +127,6 @@ public struct Report: Codable {
         }
         .sorted { $0.bytes > $1.bytes }
 
-        func subtree(_ p: Proc) -> [Proc] { [p] + (children[p.pid] ?? []).flatMap(subtree) }
-
         var found: [Leftover] = []
         for p in procs where !Classify.isAppBundled(p) && Classify.isDevRuntime(p) {
             let reason: String
@@ -136,16 +136,38 @@ public struct Report: Codable {
                 reason = "Whatever started it has closed"
             } else { continue }
             found.append(Leftover(root: Member(proc: p, label: Classify.label(p)), reason: reason,
-                                  project: project(p).map(Classify.projectName), procs: subtree(p)))
+                                  project: project(p).map(Classify.projectName), procs: Self.tree(p, children)))
         }
         // Keep only the top of each leftover tree.
         let leftoverPids = Set(found.map(\.root.proc.pid))
         func hasLeftoverAncestor(_ p: Proc) -> Bool {
-            var cur = byPid[p.ppid]
-            while let c = cur, c.pid > 1 { if leftoverPids.contains(c.pid) { return true }; cur = byPid[c.ppid] }
+            var cur = byPid[p.ppid], steps = 0
+            while let c = cur, c.pid > 1, steps < Self.maxDepth {
+                if leftoverPids.contains(c.pid) { return true }
+                cur = byPid[c.ppid]; steps += 1
+            }
             return false
         }
         leftovers = found.filter { !hasLeftoverAncestor($0.root.proc) }.sorted { $0.bytes > $1.bytes }
+    }
+
+    static let maxDepth = 64
+
+    /// A process and everything it started, parents before children (`stop` ends children first). Each pid once,
+    /// so a parent loop in a list that wasn't read in one instant can't go round forever.
+    static func tree(_ root: Proc, _ children: [Int32: [Proc]]) -> [Proc] {
+        var out: [Proc] = [], seen: Set<Int32> = [], i = 0
+        out.append(root); seen.insert(root.pid)
+        while i < out.count {
+            for c in children[out[i].pid] ?? [] where seen.insert(c.pid).inserted { out.append(c) }
+            i += 1
+        }
+        return out
+    }
+
+    /// What "Stop" on one process ends: it and everything it started, so a dev server's workers don't keep running.
+    public func tree(of root: Proc) -> [Proc] {
+        Self.tree(root, Dictionary(grouping: groups.flatMap { $0.members.map(\.proc) }, by: \.ppid))
     }
 }
 
@@ -186,5 +208,6 @@ public func stop(_ procs: [Proc], grace: TimeInterval = 3) -> UInt64 {
 
 public func formatBytes(_ b: UInt64) -> String {
     let gb = Double(b) / 1_073_741_824
-    return gb >= 1 ? String(format: "%.1f GB", gb) : String(format: "%.0f MB", Double(b) / 1_048_576)
+    // From 1023.5 MB up, "%.0f MB" would round to "1024 MB": say "1.0 GB" instead.
+    return b >= 1_073_217_536 ?String(format: "%.1f GB", gb) : String(format: "%.0f MB", Double(b) / 1_048_576)
 }

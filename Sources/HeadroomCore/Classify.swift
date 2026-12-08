@@ -5,11 +5,14 @@ enum Classify {
     static let home = NSHomeDirectory()
 
     /// Browsers and tools that live inside .app bundles but are really dev helpers, not apps you opened.
-    static let devBundleMarkers = ["/claude-code/", "/ms-playwright/", "/puppeteer/", "/.cache/", "/node_modules/"]
+    /// "/claude-code" has no closing slash: the Claude app runs its chats from ".../Claude/claude-code-fixed/a/claude.app/".
+    /// Python from Apple's command line tools runs from ".../Python3.framework/.../Python.app/".
+    static let devBundleMarkers = ["/claude-code", "/ms-playwright/", "/puppeteer/", "/.cache/", "/node_modules/",
+                                   "/Python.framework/", "/Python3.framework/"]
 
     static let devRuntimes: Set<String> = [
         "node", "bun", "deno", "npm", "npx", "pnpm", "yarn", "esbuild", "turbo", "vite",
-        "python", "python3", "ruby", "uvicorn", "gunicorn", "go", "cargo",
+        "python", "python3", "Python", "ruby", "uvicorn", "gunicorn", "go", "cargo",
         "chrome", "chromium", "Chromium", "headless_shell", "firefox", "pw_run.sh",
     ]
 
@@ -19,7 +22,12 @@ enum Classify {
     static func label(_ p: Proc) -> String { p.facts.label }
 
     static func isAppBundled(path: String) -> Bool {
-        path.contains(".app/") && !devBundleMarkers.contains { path.contains($0) }
+        bundle(path) != nil && !devBundleMarkers.contains { path.contains($0) }
+    }
+
+    /// The outermost app bundle in a path. Chrome's main process can run from "Google Chrome.app.bundle/".
+    static func bundle(_ path: String) -> Range<String.Index>? {
+        [".app/", ".app.bundle/"].compactMap { path.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }
     }
 
     static func isDevRuntime(name: String, path: String) -> Bool {
@@ -29,7 +37,7 @@ enum Classify {
 
     /// The outermost .app in the path, so every Chrome helper counts as "Google Chrome".
     static func appName(path: String) -> String? {
-        guard isAppBundled(path: path), let r = path.range(of: ".app/") else { return nil }
+        guard isAppBundled(path: path), let r = bundle(path) else { return nil }
         return (String(path[..<r.lowerBound]) as NSString).lastPathComponent
     }
 
@@ -122,7 +130,7 @@ enum Classify {
         if ["zsh", "bash", "sh", "fish", "login"].contains(name) { return "Shell" }
         let cmd = ([path] + args).joined(separator: " ").lowercased()
         let rules: [(String, String)] = [
-            ("/claude-code/", "Claude Code session"),
+            ("/claude-code", "Claude Code session"),
             ("next dev", "Next.js dev server"), ("next-server", "Next.js dev server"), ("next/dist", "Next.js"),
             ("vitest", "Test runner (Vitest)"), ("vite", "Vite dev server"), ("astro dev", "Astro dev server"), ("expo start", "Expo"),
             ("tsserver", "TypeScript checker"), ("typescript-language-server", "TypeScript checker"),

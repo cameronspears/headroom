@@ -24,14 +24,16 @@ struct HeadroomApp: App {
             // One copy only: a second governor would fight the first. launchd's copy gives a copy that is handing
             // over to it (below, or after turning on "Keep Headroom running") 5 seconds to go.
             if LoginAgent.startedByLaunchd { for _ in 0..<50 where another() { usleep(100_000) } }
-            if another() { exit(0) }
+            // launchd restarts its copy only after a failed exit, so a slow handover leaves with 75 ("try again later")
+            // and launchd tries again in about 10 seconds. With 0, Headroom stayed gone once the other copy quit.
+            if another() { exit(LoginAgent.startedByLaunchd ? 75 : 0) }
             // Opened by hand after a Quit: let launchd run Headroom instead, so a crash is restarted and no held job
             // is left frozen. If launchd won't, this copy carries on.
             if !LoginAgent.startedByLaunchd, LoginAgent.isInstalled, LoginAgent.kickstart() { exit(0) }
         }
         // Made only now: `--install` and `--uninstall` used to build it first, and took the watcher's lock from the
         // copy launchd had just started.
-        let model = Model()
+        let model = Model(live: !args.contains("--snapshot"))
         _model = State(initialValue: model)
         snapshotIfAsked(model)
     }
@@ -42,14 +44,17 @@ struct HeadroomApp: App {
                 .onAppear { model.popoverOpen = true }
                 .onDisappear { model.popoverOpen = false }
         } label: {
-            Image(systemName: model.health.symbol)
-            Text(formatBytes(model.report.status.availableBytes))
+            let l = model.menuLabel
+            Image(systemName: l.health.symbol).accessibilityHidden(true)
+            Text(l.free).accessibilityLabel("\(l.health.word), \(l.free) free")
         }
         .menuBarExtraStyle(.window)
 
         Settings { SettingsView(model: model) }
     }
 }
+
+struct MenuLabel: Equatable { let health: Health; let free: String }
 
 /// The one-line answer to "is my Mac OK?". Each state has its own word, icon shape and colour.
 enum Health {
@@ -74,16 +79,26 @@ enum Health {
 
 struct Panel: View {
     let model: Model
+    @State private var middleHeight: CGFloat = 0
 
     var body: some View {
         let r = model.report
+        // The middle scrolls once it would push Settings and Quit below the bottom of the screen.
+        let maxMiddle = max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 320)
         VStack(alignment: .leading, spacing: Theme.Space.s5) {
             MemoryMap(model: model)
-            if !r.leftovers.isEmpty { LeftoversCard(model: model) }
-            if !model.batches.isEmpty { Batches(batches: model.batches) }
-            AgentJobs(model: model)
-            Chats(model: model, sessions: Array(r.sessions.prefix(5)))
-            TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Space.s5) {
+                    if !r.leftovers.isEmpty { LeftoversCard(model: model) }
+                    if !model.batches.isEmpty { Batches(batches: model.batches) }
+                    AgentJobs(model: model)
+                    Chats(model: model, sessions: Array(r.sessions.prefix(5)))
+                    TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { middleHeight = $0 }
+            }
+            .frame(height: min(middleHeight, maxMiddle))
+            .scrollBounceBehavior(.basedOnSize)
             Footer()
         }
         .padding(Theme.Space.s4)
@@ -134,19 +149,25 @@ struct MemoryMap: View {
         let squeezed = min(s.compressedBytes, s.totalBytes - agent)
         let free = min(s.availableBytes, s.totalBytes - agent - squeezed)
         let apps = s.totalBytes - agent - squeezed - free
-        let parts: [(String, UInt64, Color)] = [
-            ("Apps", apps, Theme.inkMuted), ("Agent jobs", agent, Theme.ink),
-            ("Squeezed", squeezed, Theme.borderStrong), ("Free", free, Theme.surfaceSunken),
+        // On standby nothing is watched, so agent jobs are unknown, not zero.
+        let parts: [(String, String, Color)] = [
+            ("Apps", formatBytes(apps), Theme.inkMuted), ("Agent jobs", model.governor == nil ? "—" : formatBytes(agent), Theme.ink),
+            ("Squeezed", formatBytes(squeezed), Theme.borderStrong), ("Free", formatBytes(free), Theme.surfaceSunken),
         ]
+        let sizes = [apps, agent, squeezed, free]
+        let amount = Text(formatBytes(s.availableBytes)).font(.ui(Theme.Size.hero, .semibold))
+        let freeWord = Text("free").font(.ui(Theme.Size.body)).foregroundStyle(Theme.inkMuted)
+        let state = Label(model.health.word, systemImage: model.health.symbol)
+            .font(.ui(Theme.Size.small, .semibold)).foregroundStyle(model.health.color).lineLimit(1).fixedSize()
 
         VStack(alignment: .leading, spacing: Theme.Space.s3) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
-                Text(formatBytes(s.availableBytes)).font(.ui(Theme.Size.hero, .semibold))
-                Text("free").font(.ui(Theme.Size.body)).foregroundStyle(Theme.inkMuted)
-                Spacer()
-                Label(model.health.word, systemImage: model.health.symbol)
-                    .font(.ui(Theme.Size.small, .semibold))
-                    .foregroundStyle(model.health.color)
+            // One line when it fits; with a wide number like "1023 MB" the state moves under it instead of wrapping.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) { amount; freeWord; Spacer(); state }
+                VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) { amount; freeWord }
+                    state
+                }
             }
             .accessibilityElement(children: .combine)
 
@@ -156,15 +177,17 @@ struct MemoryMap: View {
                     HStack(spacing: 2) {
                         ForEach(parts.indices, id: \.self) { i in
                             Rectangle().fill(parts[i].2)
-                                .frame(width: max(0, w * CGFloat(parts[i].1) / CGFloat(s.totalBytes) - 2))
+                                .frame(width: max(0, w * CGFloat(sizes[i]) / CGFloat(s.totalBytes) - 2))
                         }
                     }
                     .frame(height: 12)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .background(RoundedRectangle(cornerRadius: 4).fill(Theme.surfaceSunken))
-                    // The reserve line: Headroom never lets memory fill past this point.
+                    // The edge shows where the bar ends even when most of it is free (3:1 against the panel).
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.borderStrong, lineWidth: 1))
+                    // Where holding starts: crowds of agent jobs wait rather than shrink free memory past this line.
                     Rectangle().fill(Theme.ink).frame(width: 2, height: 20)
-                        .offset(x: w * (1 - CGFloat(model.reserveBytes) / CGFloat(s.totalBytes)) - 1)
+                        .offset(x: w * (1 - CGFloat(holdLine) / CGFloat(s.totalBytes)) - 1)
                 }
             }
             .frame(height: 20)
@@ -180,18 +203,24 @@ struct MemoryMap: View {
         }
     }
 
-    private func legend(_ p: (String, UInt64, Color)) -> some View {
+    private func legend(_ p: (String, String, Color)) -> some View {
         HStack(spacing: Theme.Space.s2) {
             RoundedRectangle(cornerRadius: 2).fill(p.2).frame(width: 12, height: 12)
                 .overlay(RoundedRectangle(cornerRadius: 2).stroke(Theme.borderStrong, lineWidth: p.0 == "Free" ? 1 : 0))
             Text(p.0).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
-            Text(formatBytes(p.1)).font(.ui(Theme.Size.small, .medium))
+            Text(p.1).font(.ui(Theme.Size.small, .medium))
+                .accessibilityLabel(p.1 == "—" ? "not watched" : p.1)
         }
+        .accessibilityElement(children: .combine)
     }
+
+    /// The governor lets a crowd's copies use 80% of free memory, less the reserve (Governor.plannable). So holding
+    /// starts when free memory would fall to the reserve divided by 0.8, and sooner while macOS squeezes other apps.
+    private var holdLine: UInt64 { model.reserveBytes * 5 / 4 }
 
     private func footnote(_ s: MemoryStatus) -> String {
         let disk = s.swapUsedBytes > 0 ? " \(formatBytes(s.swapUsedBytes)) is on disk." : ""
-        return "The marker is the \(formatBytes(model.reserveBytes)) Headroom keeps free.\(disk)"
+        return "Crowds of agent jobs wait before free memory drops past the marker at \(formatBytes(holdLine)), and sooner if macOS starts squeezing apps.\(disk)"
     }
 }
 
@@ -218,21 +247,27 @@ struct LeftoversCard: View {
         let total = list.reduce(0) { $0 + $1.bytes }
         VStack(alignment: .leading, spacing: Theme.Space.s3) {
             HStack(alignment: .top, spacing: Theme.Space.s2) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.s1) {
                     Text("\(list.count) leftover\(list.count == 1 ? "" : "s") holding \(formatBytes(total))")
                         .font(.ui(Theme.Size.body, .semibold))
-                    Text("Still running, but whatever started \(list.count == 1 ? "it" : "them") has closed.")
+                    Text("Still running, but nothing is using \(list.count == 1 ? "it" : "them").")
                         .font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
                 }
             }
             ForEach(list.prefix(3)) { l in
-                Row(title: l.root.label, detail: l.project, value: formatBytes(l.bytes))
+                VStack(alignment: .leading, spacing: 0) {
+                    Row(title: l.root.label, detail: l.project, value: formatBytes(l.bytes))
+                    Text(l.reason).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                }
+                .accessibilityElement(children: .combine)
             }
             HStack {
                 Spacer()
-                Button(model.busy ? "Stopping…" : "Stop leftovers") { model.stop(list) }
+                let stopping = model.isStopping(list.map(\.root.proc))
+                Button(stopping ? "Stopping…" : "Stop leftovers") { model.stop(list) }
                     .buttonStyle(PrimaryButton())
+                    .disabled(stopping)
             }
         }
         .padding(Theme.Space.s3)
@@ -248,13 +283,18 @@ struct Batches: View {
         VStack(alignment: .leading, spacing: Theme.Space.s2) {
             SectionTitle(title: "Batches")
             ForEach(batches, id: \.pid) { b in
+                let label = Text(b.label).font(.ui(Theme.Size.small, .semibold)).lineLimit(1)
+                let progress = Text("\(b.done) of \(b.total) done · \(b.running) running").font(.ui(Theme.Size.caption))
+                    .foregroundStyle(Theme.inkMuted).fixedSize()
+                let eta = b.eta.map { Text("about \(Runner.duration($0)) left").font(.ui(Theme.Size.caption)).fixedSize() }
                 VStack(alignment: .leading, spacing: Theme.Space.s1) {
-                    HStack(spacing: Theme.Space.s2) {
-                        Text(b.label).font(.ui(Theme.Size.small, .semibold)).lineLimit(1)
-                        Text("\(b.done) of \(b.total) done · \(b.running) running").font(.ui(Theme.Size.caption))
-                            .foregroundStyle(Theme.inkMuted).lineLimit(1)
-                        Spacer(minLength: Theme.Space.s2)
-                        if let eta = b.eta { Text("about \(Runner.duration(eta)) left").font(.ui(Theme.Size.caption)).fixedSize() }
+                    // One line when it all fits, otherwise the progress words get their own line: never a clipped "4 run…".
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: Theme.Space.s2) { label.fixedSize(); progress; Spacer(minLength: Theme.Space.s2); eta }
+                        VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                            HStack(spacing: Theme.Space.s2) { label; Spacer(minLength: Theme.Space.s2); eta }
+                            progress
+                        }
                     }
                     ProgressView(value: Double(b.done), total: Double(max(b.total, 1))).tint(Theme.ink)
                 }
@@ -295,8 +335,11 @@ struct AgentJobs: View {
                     HStack(spacing: Theme.Space.s2) {
                         Image(systemName: k.waiting > 0 ? "pause.circle" : "play.circle.fill")
                             .foregroundStyle(k.waiting > 0 ? Theme.warning : Theme.success)
+                            .accessibilityHidden(true)
                         Text(k.name).font(.ui(Theme.Size.small)).lineLimit(1)
-                        if k.count > 1 { Text("×\(k.count)").font(.ui(Theme.Size.small, .semibold)) }
+                        if k.count > 1 {
+                            Text("×\(k.count)").font(.ui(Theme.Size.small, .semibold)).accessibilityLabel("\(k.count) copies")
+                        }
                         Text(k.waiting == 0 ? "running" : running == 0 ? waitWord : "\(running) running, \(k.waiting) \(waitWord)")
                             .font(.ui(Theme.Size.caption))
                             .foregroundStyle(k.waiting > 0 ? Theme.warning : Theme.inkMuted)
@@ -308,7 +351,7 @@ struct AgentJobs: View {
                     .accessibilityElement(children: .combine)
                 }
                 if kinds.count > 4 {
-                    Text("and \(kinds.count - 4) more kinds").font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                    Text("and \(kinds.count - 4) more kind\(kinds.count == 5 ? "" : "s")").font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                 }
             }
         }
@@ -377,7 +420,12 @@ struct TopUsers: View {
                     HStack(spacing: Theme.Space.s2) {
                         Row(title: m.label, detail: m.session, value: formatBytes(m.proc.footprint), small: true)
                         if m.label != "Claude Code session" && m.label != "Shell" {
-                            Button("Stop") { model.stopProcs([m.proc]) }.buttonStyle(QuietButton())
+                            // Its whole tree, as leftovers are: stopping only the top left its workers running.
+                            let stopping = model.isStopping([m.proc])
+                            Button(stopping ? "Stopping…" : "Stop") { model.stopProcs(model.report.tree(of: m.proc)) }
+                                .buttonStyle(QuietButton())
+                                .disabled(stopping)
+                                .accessibilityLabel("Stop \(m.label)")
                         }
                     }
                     .padding(.leading, 24)
@@ -392,13 +440,17 @@ struct TopUsers: View {
                 if let icon = icon(g) { Image(nsImage: icon).resizable() } else { Color.clear }
             }
             .frame(width: 16, height: 16)
+            .accessibilityHidden(true) // the name beside it says the same
             Row(title: g.title, detail: nil, value: formatBytes(g.bytes))
         }
     }
 
+    /// The outermost bundle, ".app/" or Chrome's ".app.bundle/", as Classify names the app.
     private func icon(_ g: HeadroomCore.Group) -> NSImage? {
-        guard let path = g.members.first?.proc.path, let r = path.range(of: ".app/") else { return nil }
-        return NSWorkspace.shared.icon(forFile: String(path[..<r.lowerBound]) + ".app")
+        guard let path = g.members.first?.proc.path,
+              let r = [".app/", ".app.bundle/"].compactMap({ path.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound })
+        else { return nil }
+        return NSWorkspace.shared.icon(forFile: String(path[..<r.upperBound].dropLast()))
     }
 }
 
@@ -430,8 +482,14 @@ struct SettingsView: View {
                     "When memory gets tight, stop dev processes that have sat idle for 10 minutes after whatever started them closed.",
                     Binding(get: { model.autopilot }, set: { model.autopilot = $0 }))
             setting("Keep Headroom running",
-                    "Start at login, and restart within seconds if Headroom ever crashes, so a waiting job is never left paused.",
-                    Binding(get: { model.launchAtLogin }, set: { model.launchAtLogin = $0 }))
+                    "Start at login, and restart within seconds if Headroom ever crashes, so a waiting job is never left paused. Turning this off quits Headroom now.",
+                    Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
+            if let error = model.loginError {
+                Label(error, systemImage: "xmark.octagon.fill")
+                    .font(.ui(Theme.Size.small)).foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onAppear { AccessibilityNotification.Announcement(error).post() }
+            }
         }
         .padding(Theme.Space.s5)
         .frame(width: 440)
@@ -548,15 +606,19 @@ struct QuietButton: ButtonStyle {
     }
 }
 
-/// Quitting releases every waiting job at once, which can itself cause swapping. Say so first.
-@MainActor func confirmQuit() {
-    let waiting = Model.shared?.agentJobs.filter { $0.state == .paused }.count ?? 0
-    guard waiting > 0 else { NSApp.terminate(nil); return }
+@MainActor func confirmQuit() { if okToLetJobsGo(action: "Quit anyway") { NSApp.terminate(nil) } }
+
+/// Stopping this copy (Quit, or the "Keep Headroom running" switch) releases every waiting job at once, which can
+/// itself cause swapping. Say so first. Watch-only mode holds nothing, so there's nothing to warn about.
+@MainActor func okToLetJobsGo(action: String) -> Bool {
+    guard let model = Model.shared, model.enforcing else { return true }
+    let waiting = model.agentJobs.filter { $0.state == .paused }.count
+    guard waiting > 0 else { return true }
     let alert = NSAlert()
     alert.messageText = "\(waiting) agent job\(waiting == 1 ? " is" : "s are") waiting their turn"
-    alert.informativeText = "If you quit, they'll all start at once, and your Mac may slow down while they run."
-    alert.addButton(withTitle: "Keep Headroom running")
-    alert.addButton(withTitle: "Quit anyway")
+    alert.informativeText = "If Headroom stops now, they'll all start at once, and your Mac may slow down while they run."
+    alert.addButton(withTitle: "Keep them waiting")
+    alert.addButton(withTitle: action)
     NSApp.activate()
-    if alert.runModal() == .alertSecondButtonReturn { NSApp.terminate(nil) }
+    return alert.runModal() == .alertSecondButtonReturn
 }

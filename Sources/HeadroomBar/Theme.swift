@@ -15,7 +15,8 @@ enum Theme {
     static let onAccent = Color(light: 0x170D09, dark: 0x170D09)
     static let success = Color(light: 0x007083, dark: 0x72CEDE)
     static let warning = Color(light: 0x906106, dark: 0xF1C45E)
-    static let warningTint = Color(light: 0xFEF3D6, dark: 0x31240E)
+    /// A shade lighter than Canon's #FEF3D6, so the accent "Stop leftovers" button on it reaches 3:1 (3.06, was 2.98).
+    static let warningTint = Color(light: 0xFFF6E0, dark: 0x31240E)
     static let danger = Color(light: 0xA91228, dark: 0xF17074)
 
     /// The classic typographer's scale. Nothing smaller than 12.
