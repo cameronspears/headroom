@@ -511,7 +511,14 @@ public final class Runner {
     /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
     /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
     public static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
-        let steps = shellSteps(command).compactMap { step -> String? in
+        let steps = programs(command, peak: peak)
+        return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
+    }
+
+    /// The kind of job each step of a command runs, in order: `cd x && nice blender -b a.blend | tee log` is
+    /// ["blender", "tee"]. Words that are only arguments (`echo blender`) are never a program.
+    public static func programs(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> [String] {
+        shellSteps(command).compactMap { step -> String? in
             var words = step[...]
             // FOO=bar, and wrappers with their own flags and values: `nice -n 19 blender` is blender, not "-n".
             var afterWrapper = false
@@ -543,7 +550,6 @@ public final class Runner {
             let sig = Governor.signature(first, Array(words))
             return Governor.isJobName(sig) ? sig : nil
         }
-        return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
     }
 
     /// A command line as the shell reads it: steps (split at ; & | and newlines) of words, with quotes honoured, so

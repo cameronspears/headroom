@@ -398,9 +398,10 @@ json.dump(d, open(p, "w"))
 PY
 plain=$(hook "ls -la"); par=$(hook "for f in a b c; do ./render \$f & done; wait"); viarun=$(hook "printf 'a\nb\n' | headroom run")
 generic=$(hook "node build.js"); specific=$(hook "./bigrender scene.blend"); flag=$(hook "sed -n 1,20p notes.txt")
-if [ -z "$plain" ] && [ -z "$par" ] && [ -z "$viarun" ] && [ -z "$generic" ] && [ -z "$flag" ] && [[ "$specific" == *"3.0 GB"* ]]; then
-    pass "8 hook: silent on ordinary commands, parallel launches (the watcher handles those), headroom run, 'sed -n' (though '-n' was once learned as a 3 GB job), and 'node' despite node once using 900 MB; warns about a program known to need 3 GB"
-else fail "8 hook: plain='${plain:0:50}' parallel='${par:0:50}' via-run='${viarun:0:50}' generic='${generic:0:50}' flag='${flag:0:50}' specific='${specific:0:50}'"; fi
+said=$(hook "echo bigrender is done; grep bigrender notes.txt")   # named, but not run
+if [ -z "$plain" ] && [ -z "$par" ] && [ -z "$viarun" ] && [ -z "$generic" ] && [ -z "$flag" ] && [ -z "$said" ] && [[ "$specific" == *"3.0 GB"* ]]; then
+    pass "8 hook: silent on ordinary commands, parallel launches (the watcher handles those), headroom run, 'sed -n' (though '-n' was once learned as a 3 GB job), 'node' despite node once using 900 MB, and a heavy program's name in an argument; warns about a program known to need 3 GB"
+else fail "8 hook: plain='${plain:0:50}' parallel='${par:0:50}' via-run='${viarun:0:50}' generic='${generic:0:50}' flag='${flag:0:50}' named='${said:0:50}' specific='${specific:0:50}'"; fi
 # Job names: wrappers and their flags are skipped, inline code is one kind of job, flags are never names.
 names=$(for c in "nice -n 19 blender -b x.blend" "cd out && FOO=1 time -p ./bigrender a" "node -e 'console.log(1); x()'" \
     "python3 -m pytest -q" "xargs -P 8 -n 1 ffmpeg -i" "node -r ts-node/register build.ts" \

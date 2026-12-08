@@ -16,18 +16,13 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     let reserve = Governor.defaultReserve(status.totalBytes)
     // Same strict figure the governor plans with, so the advice matches what it will allow.
     let spare = UInt64(max(0, Governor.plannable(status) - Int64(reserve)))
-    let words = Set(command.split(whereSeparator: { " /;&|()\"'\n".contains($0) }).map { $0.lowercased() })
+    // Only the programs the command runs, named the way Headroom names jobs. Matched on words anywhere in the command,
+    // a timer (`perl -e 'alarm 10; exec …'`) drew a note about a 2.8 GB `perl alarm`, and `echo blender` one about Blender.
     // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
     // nothing about this command. Only specific programs or scripts get a size note.
     // One note per program however it's capitalised (the watcher learns `Blender`, a batch learns `blender`): the biggest.
-    // Every word of the name must be in the command (an interpreter by its start, so `python3` matches "python"):
-    // matched on its last word alone, `echo set an alarm` was warned about a 2.8 GB `perl alarm`.
-    func mentioned(_ signature: String) -> Bool {
-        let parts = signature.lowercased().split(separator: " ").map(String.init)
-        return parts.enumerated().allSatisfy { i, part in
-            i == 0 && parts.count > 1 ? words.contains { $0.hasPrefix(part) } : words.contains(part)
-        }
-    }
+    let ran = Set(Runner.programs(command).map { $0.lowercased() })
+    func mentioned(_ signature: String) -> Bool { ran.contains(signature.lowercased()) }
     let heavy = Dictionary(grouping: Profiles.heavyList().filter { mentioned($0.signature) }, by: { $0.signature.lowercased() }).values.compactMap { $0.max { $0.peak < $1.peak } }.sorted { $0.peak > $1.peak }
     var lines: [String] = []
     // Only when macOS itself says memory is under pressure; a busy Mac is often low on truly free
