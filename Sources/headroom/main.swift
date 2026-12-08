@@ -197,14 +197,18 @@ case "disk":
     // Disk space: store identical files once, start new worktrees shared, trim package caches. Never deletes your files.
     let me = myPath
     func say(_ t: String) { print(t); fflush(stdout) }
-    switch args.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "status" {
+    let sub = args.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "status"
+    if ["share", "adopt", "keep"].contains(sub), !Disk.configReadable {
+        print("disk.json can't be read as settings, so Headroom doesn't know which folders are yours. Fix it or remove it: \(Governor.stateDir.path)/disk.json"); exit(1)
+    }
+    switch sub {
     case "status":
         if json { printJSON(Disk.state()) } else { print(Disk.statusText()) }
     case "share":
         let dry = args.contains("--dry-run")
         guard let r = Disk.share(apply: !dry, progress: say) else { print("Another disk job is running. Try again in a few minutes."); exit(1) }
-        print(dry ? "Dry run, nothing changed: \(r.candidates.formatted()) files could be stored once, freeing up to \(formatBytes(r.couldShare)). Already saving about \(formatBytes(r.state.sharedBytes))."
-                  : "Stored \(r.newlyShared.formatted()) identical files once, freeing about \(formatBytes(r.freed))\(r.skipped > 0 ? " (\(r.skipped) left alone: they changed or couldn't be read)" : ""). Sharing now saves about \(formatBytes(r.state.sharedBytes)). \(formatBytes(Disk.space().free)) free.")
+        print(dry ? "Dry run, nothing changed: \(r.candidates.formatted()) file\(r.candidates == 1 ? "" : "s") could be stored once, freeing up to \(formatBytes(r.couldShare)). Already saving about \(formatBytes(r.state.sharedBytes))."
+                  : "Stored \(r.newlyShared.formatted()) identical file\(r.newlyShared == 1 ? "" : "s") once, freeing about \(formatBytes(r.freed))\(r.skipped > 0 ? " (\(r.skipped) left alone: they changed or couldn't be read)" : ""). Sharing now saves about \(formatBytes(r.state.sharedBytes)). \(formatBytes(Disk.space().free)) free.")
     case "adopt":
         let n = Disk.adopt().adopted
         print(n == 0 ? "No new worktree needed node_modules." : "\(n) worktree\(n == 1 ? "" : "s") now share\(n == 1 ? "s" : "") node_modules with a matching checkout.")

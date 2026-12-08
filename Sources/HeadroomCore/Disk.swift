@@ -37,7 +37,14 @@ public enum Disk {
         /// The roots to walk: each once, and none that sits inside another. A folder inside one already watched was
         /// walked twice, and each file counted as sharing storage with itself.
         var distinctRoots: [String] {
-            let clean = Array(Set(roots.map { URL(fileURLWithPath: $0).standardizedFileURL.path })).sorted()
+            // The real path: a root that is a symlink was walked as a link (0 files), and `~/projects` beside
+            // `~/Projects/app` on a case-blind disk was walked twice.
+            let clean = Array(Set(roots.map { r -> String in
+                let std = URL(fileURLWithPath: r).standardizedFileURL.path
+                guard let real = realpath(std, nil) else { return std }
+                defer { free(real) }
+                return String(cString: real)
+            })).sorted()
             return clean.filter { r in !clean.contains { $0 != r && r.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") } }
         }
     }
@@ -145,7 +152,7 @@ public enum Disk {
     static let tempPrefix = ".headroom-clone-"
 
     /// Walks the roots. Returns files worth sharing, plus what each repo holds.
-    static func scan(_ cfg: Config, state: inout State) -> [Entry] {
+    static func scan(_ cfg: Config, state: inout State, apply: Bool = true) -> [Entry] {
         var entries: [Entry] = []
         var repos: [RepoUse] = []
         var unreadable: [String] = []
@@ -186,7 +193,8 @@ public enum Disk {
                 if strncmp(name, tempPrefix, tempPrefix.utf8.count) == 0 {
                     // A temp file from a run that was cut short. Ours, never a person's: safe to remove once stale.
                     // Judged by change time, which the clone sets when it's made (mtime is copied from the old file).
-                    if st.st_ctimespec.tv_sec < time(nil) - 3600 { unlink(e.pointee.fts_path) }
+                    // Not on a dry run, which promises to change nothing. Flags cleared first: a lock copied onto it stranded it.
+                    if apply, st.st_ctimespec.tv_sec < time(nil) - 3600 { lchflags(e.pointee.fts_path, 0); unlink(e.pointee.fts_path) }
                     continue
                 }
                 // Only your own files: a clone can't keep another owner (root, after `sudo npm i`), so it would quietly
@@ -268,7 +276,7 @@ public enum Disk {
         let tmp = (dst.path as NSString).deletingLastPathComponent + "/\(tempPrefix)\(getpid())-\(tempCount)"
         guard clonefile(src, tmp, UInt32(CLONE_NOFOLLOW)) == 0 else { return .failed }
         var keepTemp = false
-        defer { if !keepTemp { unlink(tmp) } }
+        defer { if !keepTemp { lchflags(tmp, 0); unlink(tmp) } }
         // The clone is a frozen picture of src. Compare that picture, not src itself, with dst.
         guard sameBytes(tmp, dst.path) else { return .differs }
         // Make the clone look like dst: drop what it inherited from src, then copy dst's own metadata.
@@ -293,9 +301,19 @@ public enum Disk {
         guard setattrlist(tmp, &list, &born, MemoryLayout<timespec>.size, UInt32(FSOPT_NOFOLLOW)) == 0 else { return .failed }
         // Never swap a file some program has open: it would go on writing to the old copy, and those writes would vanish.
         guard !open.contains(dev: dst.dev, ino: dst.ino) else { return .changed }
-        guard rename(tmp, dst.path) == 0 else { return .failed }
-        keepTemp = true
-        return .shared
+        // Swap, don't overwrite: the old file stays whole under the temp name until we've looked once more. A program
+        // could have opened or written it in the moment before the swap (a cached open-files list let a write vanish).
+        // Under its temp name nobody can open it any more, so a fresh look now is final. The swap itself bumps the
+        // change time, so judge by size, modified date and open handles.
+        guard renamex_np(tmp, dst.path, UInt32(RENAME_SWAP)) == 0 else { return .failed }
+        var old = stat()
+        let untouched = lstat(tmp, &old) == 0 && old.st_ino == dst.ino && old.st_size == dst.size
+            && old.st_mtimespec.tv_sec == dst.mtime.tv_sec && old.st_mtimespec.tv_nsec == dst.mtime.tv_nsec
+            && !open.contains(dev: dst.dev, ino: dst.ino, fresh: true)
+        if untouched { return .shared }   // the deferred unlink removes the old copy
+        // Put the old file, with whatever was written to it, back under its name.
+        if renamex_np(tmp, dst.path, UInt32(RENAME_SWAP)) != 0 { keepTemp = true; return .failed }
+        return .changed
     }
 
     /// Files that programs have open, by disk and file number: one look at every process, repeated when over a second
@@ -306,8 +324,9 @@ public enum Disk {
         private var ids: Set<ID> = []
         private var at = 0.0
 
-        func contains(dev: Int32, ino: UInt64) -> Bool {
-            if FastPath.now() - at > 1 { refresh() }
+        /// `fresh`: look again now. After a swap a list even a second old can miss a file opened just before it.
+        func contains(dev: Int32, ino: UInt64, fresh: Bool = false) -> Bool {
+            if fresh || FastPath.now() - at > 1 { refresh() }
             return ids.contains(ID(dev: dev, ino: ino))
         }
 
@@ -356,7 +375,7 @@ public enum Disk {
         let started = Date(), before = space().free
         let cfg = config()
         var st = state()
-        let entries = scan(cfg, state: &st)
+        let entries = scan(cfg, state: &st, apply: apply)
         progress?("Looked at \(st.filesSeen.formatted()) files in \(Int(Date().timeIntervalSince(started)))s. Comparing \(entries.count.formatted()) big enough to matter.")
 
         // Hashes remembered from earlier runs. A file is the same file if its id, size and change time match.
@@ -368,7 +387,8 @@ public enum Disk {
         }
         var fresh: [String: String] = [:]
         func digest(_ e: Entry) -> String? {
-            let key = "\(e.dev):\(e.ino):\(e.size):\(e.mtime.tv_sec):\(e.mtime.tv_nsec)"
+            // Change time too: content rewritten with its modified date put back (`touch -r`, `rsync -t`) kept an old hash.
+            let key = "\(e.dev):\(e.ino):\(e.size):\(e.mtime.tv_sec):\(e.mtime.tv_nsec):\(e.ctime.tv_sec):\(e.ctime.tv_nsec)"
             if let h = known[key] ?? fresh[key] { fresh[key] = h; return h }
             guard let h = hash(e.path) else { return nil }
             fresh[key] = h
@@ -399,19 +419,21 @@ public enum Disk {
                 let src = groups[0][0]
                 for group in groups.dropFirst() {
                     count(group)   // already shared among themselves
+                    // The group's blocks are stored once, so moving the whole group frees them once.
+                    res.couldShare += UInt64(group[0].size)
+                    var moved = 0
                     for dst in group {
                         res.candidates += 1
-                        res.couldShare += UInt64(dst.size)
                         guard apply else { continue }
                         switch replaceWithClone(src: src.path, dst: dst, open: openFiles) {
-                        case .shared:
-                            res.newlyShared += 1
-                            // It was one of `group.count` files sharing blocks; only the last to leave frees them. Count it shared now.
-                            if dst.path != group[0].path { continue }
-                            sharedBytes += UInt64(dst.size); sharedFiles += 1
-                            if dst.repo >= 0 { repoShared[dst.repo] += UInt64(dst.size) }
+                        case .shared: res.newlyShared += 1; moved += 1
                         case .changed, .differs, .failed: res.skipped += 1
                         }
+                    }
+                    // Only when every file of the group has moved are its old blocks gone; one left behind still holds them.
+                    if moved == group.count {
+                        sharedBytes += UInt64(group[0].size); sharedFiles += 1
+                        if group[0].repo >= 0 { repoShared[group[0].repo] += UInt64(group[0].size) }
                     }
                 }
             }
@@ -475,9 +497,11 @@ public enum Disk {
 
     static func isDir(_ p: String) -> Bool { var st = stat(); return lstat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR }
 
-    static func lockfile(in dir: String) -> (name: String, data: Data)? {
-        for n in lockfiles { if let d = FileManager.default.contents(atPath: "\(dir)/\(n)") { return (n, d) } }
-        return nil
+    /// Every lockfile it has, in a fixed order. All must match: a repo with a stale package-lock.json beside the
+    /// pnpm-lock.yaml it really uses matched on the stale one alone.
+    static func lockfile(in dir: String) -> [Data?]? {
+        let all = lockfiles.map { FileManager.default.contents(atPath: "\(dir)/\($0)") }
+        return all.contains { $0 != nil } ? all : nil
     }
 
     /// Gives worktrees that have no `node_modules` yet a clone of one that matches their lockfile exactly:
@@ -497,7 +521,7 @@ public enum Disk {
                 if lstat(tree, &st) == 0, time(nil) - st.st_birthtimespec.tv_sec < 60 { young = true }
                 guard FileManager.default.fileExists(atPath: tree + "/package.json"), let want = lockfile(in: tree) else { continue }
                 let donor = ([repo] + trees.filter { $0 != tree }).first { d in
-                    isDir(d + "/node_modules") && lockfile(in: d).map { $0.name == want.name && $0.data == want.data } == true
+                    isDir(d + "/node_modules") && lockfile(in: d) == want
                 }
                 // Never add files git would show as new. Asked as a folder: asked as a file, git said `node_modules/`
                 // (GitHub's own Node template) didn't cover it, and adopting never ran for most repos.
@@ -597,6 +621,8 @@ public enum Disk {
     /// What launchd runs: every hour, and the moment a worktree folder changes.
     /// Each part does nothing when it has nothing to do.
     public static func keep() {
+        // A broken disk.json would fall back to the default folders, ones you may never have chosen.
+        guard configReadable else { print("\(Date()) disk.json can't be read as settings; doing nothing until it's fixed."); return }
         // A worktree that's seconds old may still be checking out; look again until it settles.
         var tries = 0
         while adopt().young, tries < 12 { sleep(5); tries += 1 }
