@@ -54,13 +54,18 @@ public struct MemoryStatus: Codable {
             }
         }
         let page = UInt64(vm_kernel_page_size)
+        // free_count already includes speculative pages (vm_stat subtracts them to print "Pages free"), and so does
+        // external_page_count (file-backed): adding speculative again counted it three times, about 2.4 GB too much.
+        // This is Activity Monitor's free plus cached files.
+        let cached = UInt64(vm.free_count) + UInt64(vm.purgeable_count) + UInt64(vm.external_page_count)
+        let available = cached > UInt64(vm.speculative_count) ? cached - UInt64(vm.speculative_count) : 0
 
         return MemoryStatus(
             totalBytes: total,
             headroomBytes: total * UInt64(max(0, level)) / 100,
             swapUsedBytes: swap.xsu_used,
             compressedBytes: UInt64(vm.compressor_page_count) * page,
-            availableBytes: UInt64(vm.free_count + vm.speculative_count + vm.purgeable_count + vm.external_page_count) * page,
+            availableBytes: available * page,
             swapouts: vm.swapouts,
             squeezedBytes: (vm.total_uncompressed_pages_in_compressor + vm.swapouts) * page,
             pressure: rawPressure >= 4 ? .critical : rawPressure >= 2 ? .warning : .normal
@@ -105,7 +110,8 @@ public struct Proc: Codable, Identifiable {
     public var name: String { facts.name }
     public var path: String { facts.path }
     public var args: [String] { facts.args }
-    public var cwd: String? { facts.cwd }
+    /// Read on every look, not cached: `cd` changes it while the process runs.
+    public let cwd: String?
     /// "Memory" as Activity Monitor shows it: the pages this process is really responsible for.
     public let footprint: UInt64
     public let cpuNanos: UInt64
@@ -126,6 +132,7 @@ public struct Proc: Codable, Identifiable {
         ppid = Int32(info.pbi_ppid)
         started = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec))
         facts = Proc.fixedFacts(pid, info)
+        cwd = facts.isDev ? Proc.workingDirectory(pid) : nil
         var usage = rusage_info_v4()
         let ok = withUnsafeMutablePointer(to: &usage) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
@@ -134,24 +141,28 @@ public struct Proc: Codable, Identifiable {
         cpuNanos = ok ? machToNanos(usage.ri_user_time + usage.ri_system_time) : 0
     }
 
-    private struct Key: Hashable { let pid: Int32; let sec: UInt64; let usec: UInt64 }
-    /// Everything about a process that can't change while it runs, worked out once.
+    /// Start time and short name: pids get reused, and a fork seen before it becomes its program (exec) still has its
+    /// parent's name, path and arguments. Keyed on pid alone, it kept them forever.
+    private struct Key: Hashable { let pid: Int32; let sec: UInt64; let usec: UInt64; let c0: UInt64; let c1: UInt64 }
+    /// Everything about a process that can't change until it becomes another program, worked out once.
     final class Fixed: Codable {
-        let path: String, name: String, args: [String], cwd: String?
+        let path: String, name: String, args: [String], isDev: Bool
         let label: String, appName: String?, isAppBundled: Bool, isDevRuntime: Bool
-        init(path: String, name: String, args: [String], cwd: String?, label: String, appName: String?, isAppBundled: Bool, isDevRuntime: Bool) {
-            (self.path, self.name, self.args, self.cwd) = (path, name, args, cwd)
+        init(path: String, name: String, args: [String], isDev: Bool, label: String, appName: String?, isAppBundled: Bool, isDevRuntime: Bool) {
+            (self.path, self.name, self.args, self.isDev) = (path, name, args, isDev)
             (self.label, self.appName, self.isAppBundled, self.isDevRuntime) = (label, appName, isAppBundled, isDevRuntime)
         }
     }
     private static var cache: [Key: Fixed] = [:]
     private static let cacheLock = NSLock()
 
-    /// Path, name, arguments and folder don't change while a process runs, so read them once.
+    /// Path, name and arguments don't change until a process becomes another program, so read them once.
     /// Command line and folder are only read for processes that could be dev work: reading them for
     /// the ~400 macOS system processes was most of the cost of a scan.
     private static func fixedFacts(_ pid: Int32, _ info: proc_bsdinfo) -> Fixed {
-        let key = Key(pid: pid, sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec)
+        var comm = info.pbi_comm
+        let (c0, c1) = withUnsafeBytes(of: &comm) { ($0.load(as: UInt64.self), $0.load(fromByteOffset: 8, as: UInt64.self)) }
+        let key = Key(pid: pid, sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec, c0: c0, c1: c1)
         cacheLock.lock(); defer { cacheLock.unlock() }
         if let hit = cache[key] { return hit }
         var bsdName = info.pbi_name
@@ -161,7 +172,7 @@ public struct Proc: Codable, Identifiable {
         let dev = mightBeDev(path)
         let name = short.isEmpty ? (path as NSString).lastPathComponent : short
         let args = dev ? arguments(pid) : []
-        let fixed = Fixed(path: path, name: name, args: args, cwd: dev ? workingDirectory(pid) : nil,
+        let fixed = Fixed(path: path, name: name, args: args, isDev: dev,
                           label: Classify.label(name: name, path: path, args: args),
                           appName: Classify.appName(path: path), isAppBundled: Classify.isAppBundled(path: path),
                           isDevRuntime: Classify.isDevRuntime(name: name, path: path))
@@ -198,58 +209,46 @@ public struct Proc: Codable, Identifiable {
         return path.isEmpty ? nil : path
     }
 
-    static func arguments(_ pid: Int32) -> [String] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
-        var buf = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return [] }
-        let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
-        // Layout: argc, exec path, padding NULs, then argc strings, each ending in a NUL (empty ones too), then the
-        // environment. Skipping every empty string let `trap ''` pull environment strings, tokens included, into args.
-        var i = 4
-        while i < size, buf[i] != 0 { i += 1 }
-        while i < size, buf[i] == 0 { i += 1 }
-        var out: [String] = []
-        out.reserveCapacity(max(0, min(argc, 256)))
-        while out.count < argc, i < size {
-            let start = i
-            while i < size, buf[i] != 0 { i += 1 }
-            out.append(String(decoding: buf[start..<i], as: UTF8.self))
-            i += 1
-        }
-        return out
-    }
+    static func arguments(_ pid: Int32) -> [String] { commandLine(pid)?.args ?? [] }
 
-    /// One variable from a process's environment, or nil.
-    static func environment(_ pid: Int32, _ name: String) -> String? {
+    /// A process's arguments, and its environment if asked, as the kernel keeps them. Nil if macOS won't show them:
+    /// it hides its own programs' (platform binaries).
+    /// Layout (xnu's exec_extract_strings): argc, the exec path, NULs padding it to an 8-byte boundary, then exactly argc
+    /// strings, each ending in a NUL (empty ones too), then the environment. Skipping every NUL after the path swallowed
+    /// an empty first argument, so environment strings, tokens included, showed up as arguments.
+    static func commandLine(_ pid: Int32, environment: Bool = false) -> (args: [String], env: [String])? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
         var buf = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return nil }
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0, size > 4 else { return nil }
         let argc = Int(buf.withUnsafeBytes { $0.load(as: Int32.self) })
-        var i = 4, seen = 0
-        while i < size, buf[i] != 0 { i += 1 }   // exec path
-        while i < size, buf[i] == 0 { i += 1 }   // padding
-        while seen < argc, i < size { while i < size, buf[i] != 0 { i += 1 }; i += 1; seen += 1 }   // arguments
-        let prefix = Array((name + "=").utf8)
-        while i < size, buf[i] != 0 {
+        var i = 4
+        while i < size, buf[i] != 0 { i += 1 }
+        i += 1
+        while i < size, (i - 4) % 8 != 0, buf[i] == 0 { i += 1 }
+        func next() -> String {
             let start = i
             while i < size, buf[i] != 0 { i += 1 }
-            if i - start >= prefix.count, buf[start..<start + prefix.count].elementsEqual(prefix) {
-                return String(decoding: buf[(start + prefix.count)..<i], as: UTF8.self)
-            }
-            i += 1
+            defer { i += 1 }
+            return String(decoding: buf[start..<min(i, size)], as: UTF8.self)
         }
-        return nil
+        var args: [String] = [], env: [String] = []
+        args.reserveCapacity(max(0, min(argc, 256)))
+        while args.count < argc, i < size { args.append(next()) }
+        while environment, i < size, buf[i] != 0 { env.append(next()) }
+        return (args, env)
     }
 
     /// A service launchd runs on purpose (a launch agent, `brew services`): launchd names each job it starts in
     /// XPC_SERVICE_NAME. What apps start carries the app's name ("application.…"), and terminals "0". Such a service has
     /// no parent but launchd, like a leftover, and was stopped as one when memory got tight.
+    /// One whose environment can't be read counts as a service: macOS hides it for its own programs, and a guess of
+    /// "leftover" would offer to stop something the Mac runs on purpose.
     public var isLaunchdService: Bool {
-        guard ppid == 1, let job = Proc.environment(pid, "XPC_SERVICE_NAME") else { return false }
+        guard ppid == 1 else { return false }
+        guard let env = Proc.commandLine(pid, environment: true)?.env else { return true }
+        guard let job = env.first(where: { $0.hasPrefix("XPC_SERVICE_NAME=") })?.dropFirst(17) else { return false }
         return !job.isEmpty && job != "0" && !job.hasPrefix("application.")
     }
 

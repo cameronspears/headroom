@@ -16,7 +16,9 @@ public final class Governor {
 
     public struct Job: Codable, Identifiable {
         public let pid: Int32
-        public let ppid: Int32
+        /// Refreshed every look: when the parent dies the job moves to launchd, and the old parent's pid can go to a
+        /// stranger, whose hold would then have stopped this job as its "child".
+        public internal(set) var ppid: Int32
         public let started: TimeInterval
         // These can change once, when a starting shell turns into the program it runs. It stays the same job,
         // so a copy held as a shell is still held, and tracked, as the program.
@@ -118,7 +120,9 @@ public final class Governor {
     }()
     private let stateDir: URL
     private var pausedFile: URL { stateDir.appendingPathComponent("paused.json") }
-    private var agentGroups: [Int32: Date] = [:]
+    /// Process groups agent work ran in: when last seen, and the start time of the group's leader then (nil if it had
+    /// already ended).
+    private var agentGroups: [Int32: (seen: Date, leader: TimeInterval?)] = [:]
     /// Which process a cached entry belongs to: start time and short name, since pids get reused and exec renames.
     private struct Key: Equatable { let sec: UInt64; let usec: UInt64; let c0: UInt64; let c1: UInt64 }
     private struct Details {
@@ -158,7 +162,8 @@ public final class Governor {
     /// seen at any of those steps: grouped by name, one crowd of 16 split into 6, and each part let one in.
     private func burst(_ ppid: Int32, _ started: TimeInterval) -> String {
         let b = bursts[ppid]
-        let id = b.map { started - $0.last < 2 ? $0.id : started } ?? started
+        // Either side of the last birth: a copy first seen late can be older, but one from an hour ago isn't in this burst.
+        let id = b.map { abs(started - $0.last) < 2 ? $0.id : started } ?? started
         bursts[ppid] = (max(b?.last ?? 0, started), id)
         return "\(ppid) \(id)"
     }
@@ -257,7 +262,7 @@ public final class Governor {
             var job: Job
             if let old = jobs[lite.pid], old.started == lite.started {
                 job = old
-                (job.name, job.signature, job.isAgent, job.hatched) = (lite.name, lite.signature, lite.isAgent, lite.hatched)
+                (job.ppid, job.name, job.signature, job.isAgent, job.hatched) = (lite.ppid, lite.name, lite.signature, lite.isAgent, lite.hatched)
                 (job.args, job.folder) = (lite.args, lite.folder)
                 job.crowd = job.crowd ?? lite.crowd.map { burst($0, lite.started) }
             } else {
@@ -413,8 +418,7 @@ public final class Governor {
         deciding = true
         defer {
             deciding = false
-            if pausedChanged { pausedChanged = false; savePaused() }
-            stopPending()
+            if pausedChanged { pausedChanged = false; commitPaused() }
             if !pendingLog.isEmpty { Self.appendLog(pendingLog); pendingLog = [] }
         }
         let crowdJobs = jobs.values.filter { $0.crowd != nil }
@@ -489,11 +493,12 @@ public final class Governor {
             // workers can't wait forever. When memory is really full (48 agents that can't all fit), they keep waiting.
             // And once a copy has waited 10 minutes, room or not: a crowd beside a job that never ends (a dev server
             // started with its tests) kept the rest frozen for as long as memory stayed short. Still one a minute, and
-            // not while the Mac is writing to swap.
+            // not while the Mac is writing to swap, unless it has waited 30 minutes: a Mac that swaps a little all the
+            // time kept the brake on, and the 10-minute rule never fired.
             let waited = now.timeIntervalSince1970 - j.started
             // One such copy a minute across all crowds, not one per crowd: 8 crowds held at once would let 8 go together.
             // And never one known to need 1 GB or more than is really free.
-            let longWait = waited >= 600 && !braking && now.timeIntervalSince(lastLongWait) > 60
+            let longWait = waited >= 600 && (!braking || waited >= 1800) && now.timeIntervalSince(lastLongWait) > 60
                 && (n < Self.bigBytes || n <= reallyFree())
             let stuck = (room > 0 || longWait) && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
@@ -555,13 +560,16 @@ public final class Governor {
         guard var j = jobs[pid], j.state == .running else { return }
         var tree = [pid: j.started], stack = [pid]
         while let p = stack.popLast() {
-            for c in children[p] ?? [] where tree[c] == nil { if let cj = jobs[c] { tree[c] = cj.started; stack.append(c) } }
+            // A child can't be older than its parent: one that is was adopted by a reused pid, and isn't ours to stop.
+            for c in children[p] ?? [] where tree[c] == nil {
+                if let cj = jobs[c], cj.started >= tree[p]! { tree[c] = cj.started; stack.append(c) }
+            }
         }
         j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
         jobs[pid] = j
         // Recorded on disk before it's stopped, so a watcher that dies at any moment never strands it.
         if mode == .enforce { pendingStops[pid] = [pid] + tree.keys.filter { $0 != pid } }
-        if deciding { pausedChanged = true } else { savePaused(); stopPending() }
+        if deciding { pausedChanged = true } else { commitPaused() }
         log("\(mode == .watch ? "Would hold" : "Holding") \(j.name) (\(formatBytes(j.tree))) — \(why)")
         if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, "hold") }
         episodes.decisionMade(at: Date())
@@ -591,14 +599,24 @@ public final class Governor {
         guard let data = try? Data(contentsOf: pausedFile),
               let list = try? JSONDecoder().decode([[Double]].self, from: data) else { return }
         for entry in list where entry.count == 2 {
-            let pid = Int32(entry[0])
+            // A damaged file must not crash every launch: Int32() traps on a number out of range.
+            guard let pid = Int32(exactly: entry[0]) else { continue }
             if let info = Proc.bsdInfo(pid), startTime(info) == entry[1] { kill(pid, SIGCONT) }
         }
         try? FileManager.default.removeItem(at: pausedFile)
     }
 
-    private func stopPending() {
+    /// Saves the paused list, then stops what was held this round. If the list can't be saved (the folder was deleted,
+    /// the disk is full), nothing is stopped: a copy stopped with no record would stay frozen if the watcher died.
+    private func commitPaused() {
+        let saved = savePaused()
         guard !pendingStops.isEmpty else { return }
+        guard saved else {
+            for pid in pendingStops.keys { jobs[pid]?.state = .running; jobs[pid]?.pausedAt = nil; jobs[pid]?.frozen = [:] }
+            log("Couldn't save the list of held jobs in \(stateDir.path), so \(pendingStops.count) held this round run instead")
+            pendingStops = [:]
+            return
+        }
         var gone = false
         for (pid, pids) in pendingStops {
             // Gone before it could be stopped: it's not waiting on anything, so stop counting it as held.
@@ -610,11 +628,15 @@ public final class Governor {
         if gone { savePaused() }
     }
 
-    private func savePaused() {
+    /// True once it's on disk. The folder is made again if it was deleted while running, then it tries once more.
+    @discardableResult private func savePaused() -> Bool {
         // What is stopped, or about to be: written before the stop, so a watcher that dies at any moment strands nothing.
         let list = jobs.values.filter { $0.state == .paused && ($0.stopped || pendingStops[$0.pid] != nil) }
             .flatMap { $0.frozen.map { [Double($0.key), $0.value] } }
-        try? JSONEncoder().encode(list).write(to: pausedFile, options: .atomic)
+        guard let data = try? JSONEncoder().encode(list) else { return false }
+        if (try? data.write(to: pausedFile, options: .atomic)) != nil { return true }
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        return (try? data.write(to: pausedFile, options: .atomic)) != nil
     }
 
     /// Tests log into their private folder, so they never clutter the log you read.
@@ -683,6 +705,13 @@ public final class Governor {
         }
 
         let now = Date()
+        // A group's number goes to a new process once every process in the group has ended. Forget a group with no
+        // process left, or whose leader is now a different process: your own terminal build that got the number was
+        // treated as agent work, and held.
+        let liveGroups = Set(info.values.map { Int32($0.pbi_pgid) })
+        agentGroups = agentGroups.filter { pgid, g in
+            liveGroups.contains(pgid) && now.timeIntervalSince(g.seen) < 6 * 3600 && (info[pgid].map { startTime($0) == g.leader } ?? true)
+        }
         result = []
         var forkWatch: [Int32] = []
         // A session you opened: an agent that has a parent to itself (the Claude app gives each session its
@@ -725,11 +754,10 @@ public final class Governor {
                 while cur > 1, hops < 64, let ci = info[cur] { if cur == scope { inside = true; break }; cur = Int32(ci.pbi_ppid); hops += 1 }
                 guard inside else { continue }
             }
-            if inTree { agentGroups[pgid] = now }
+            if inTree { agentGroups[pgid] = (now, agentGroups[pgid]?.leader ?? info[pgid].map(startTime)) }
             if scope != nil { forkWatch.append(pid) }
             result.append(lite(pid, i))
         }
-        agentGroups = agentGroups.filter { now.timeIntervalSince($0.value) < 6 * 3600 }
         if let scope { forkWatch.append(scope) }
         watchForBirths(forkWatch, alive: full ? Set(pids) : nil)
         return result
