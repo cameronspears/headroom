@@ -23,7 +23,7 @@ macOS isn't doing anything wrong. It shares memory fairly between every process,
 - **Holds back crowds.** What fills a 16 GB Mac is rarely one huge job. It's a crowd: an agent starts 48 copies of Claude, 8 Blenders or a pool of test workers at once, each modest, together far more than fits. Headroom spots copies started together and lets each extra one start only when there's memory for it. The rest wait from birth, before they've taken anything.
 - **Tells the agent.** A Claude Code hook warns Claude when memory is tight, or before it launches a program known to be heavy: "Blender peaks at about 3 GB per process. About 2 can run at once right now."
 - **Keeps the disk from filling up.** Every agent works in its own copy of your repo, and those copies are mostly the same bytes. `headroom disk` stores identical files once, gives new worktrees a shared `node_modules`, and trims package caches. It never deletes your files. See [Disk](#disk).
-- **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight.
+- **Cleans up leftovers.** Dev servers and test browsers whose terminal or agent session is gone get stopped with one click, or automatically when memory gets tight. Services launchd runs on purpose (launch agents, `brew services`) never count.
 
 ## Status
 
@@ -53,7 +53,7 @@ Then connect it to Claude Code:
 /Applications/Headroom.app/Contents/Resources/bin/headroom hook install
 ```
 
-This adds one entry to `~/.claude/settings.json` and keeps a backup of the original as `settings.json.before-headroom`. New Claude Code sessions pick it up.
+This adds one entry to `~/.claude/settings.json` and keeps a backup of the original as `settings.json.before-headroom`. If the file can't be read or isn't valid JSON, it changes nothing and says so. New Claude Code sessions pick it up.
 
 Headroom isn't notarized by Apple yet, which is why you build it yourself instead of downloading it.
 
@@ -81,7 +81,7 @@ headroom: [4/4] done in 3s, peak 411 MB
 headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/...
 ```
 
-A job that runs 3 times longer than its kind usually takes (at least 2 minutes) is stopped, with everything it started, and the batch says so: a hung job can't keep an agent waiting forever. `--timeout 600` sets the limit yourself, and works on a Mac where GNU `timeout` doesn't exist. A command that can't start says "command not found" in Headroom's own output, not only in its log. `--expect results.json` fails a job that exits 0 without writing that file, so an old results file can't pass for a fresh one. Each job's output goes to its own log file. The exit code is 0 only if every job succeeded, so a stopped batch never looks like a success. `-j 4` caps the batch size, `-- command` runs a single command once there's room (`-- "make && make test"` as one shell line, or `-- program arg1 arg2` with each argument kept exactly), and Ctrl-C or closing the terminal stops the batch and everything its jobs started. A finished job's slot is refilled the moment it exits: 200 tiny jobs take about 0.1 s. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
+A job that runs 3 times longer than its kind usually takes (at least 2 minutes) is stopped, with everything it started, and the batch says so: a hung job can't keep an agent waiting forever. `--timeout 600` sets the limit yourself, and works on a Mac where GNU `timeout` doesn't exist. A command that can't start says "command not found" in Headroom's own output, not only in its log. `--expect results.json` fails a job that exits 0 without writing that file, so an old results file can't pass for a fresh one. Each job's output goes to its own log file, kept for 14 days. Jobs run without a terminal, so one that asks for input (an ssh passphrase, `sudo`) fails at once instead of waiting forever. The exit code is 0 only if every job succeeded, so a stopped batch never looks like a success. `-j 4` caps the batch size (1 or more), `-- command` runs a single command once there's room (`-- "make && make test"` as one shell line, or `-- program arg1 arg2` with each argument kept exactly), and Ctrl-C or closing the terminal stops the batch and everything its jobs started. A finished job's slot is refilled the moment it exits: 200 tiny jobs take about 0.1 s. Several batches from different Claude sessions share memory fairly: each one publishes what it's about to use, so they don't double-book the same free memory.
 
 The first time it sees a kind of job, it runs 1 to learn its size and how many cores it uses, then lets in as many as fit. After that, it starts from the fastest batch size it has measured. Once per batch it tries one more or one fewer, if the batch is big enough to tell, so it keeps improving. `headroom learned` shows what it knows:
 
@@ -94,7 +94,7 @@ Here 2 at a time wins: each job takes a little longer, but two finish together.
 
 ## Watch it work
 
-Every decision goes to `~/Library/Logs/Headroom.log`:
+Every decision goes to `~/Library/Logs/Headroom.log`. Each log stops at 8 MB and starts over, keeping the one before as `Headroom.log.1`, so none grows without end:
 
 ```
 2026-12-02T03:50:08Z Holding claude (5 MB) — waiting for room: 24 copies of claude started at once
@@ -163,7 +163,7 @@ What it will never do:
 **The watcher: crowds.** A crowd is several copies of one program started by one parent: a script's 48 agents, `xargs -P`, a pool of workers. A copy's cost is its whole tree, so an agent counts together with the compiler it runs.
 1. **Extra copies start only when they fit.** The first copy always runs. Each further copy starts if the memory it will need is free; otherwise it waits from birth, before it has taken anything, and starts oldest first as room appears. What a copy needs comes from copies of the same crowd that have settled or finished, plus a 20% margin. Until one has shown its size, each new copy counts as 256 MB. Copies already running keep their expected growth reserved.
 2. **Tiny jobs are never held.** If copies of a kind of job have finished under 32 MB, time after time in the last hour (`git`, `tail`, a small script), new ones start at once. Holding them keeps nothing free and stalls whoever is waiting. Only finished copies count as proof: one still running may be about to grow.
-3. **Every crowd keeps moving.** A crowd with nothing running always gets one copy back, so nothing waits forever.
+3. **Every crowd keeps moving.** A crowd with nothing running always gets one copy back. Once a copy has waited 10 minutes, its crowd lets one more in each minute even if memory is short (not while the Mac is writing to swap), so a crowd beside a job that never ends, like a dev server, doesn't wait forever.
 4. **A brake, not a safety net.** If the Mac starts writing to swap, no new copies start for a few seconds. Nothing already running is ever paused. There used to be a safety net that paused the newest growing copy when memory looked short. By the rule set before the data came in (one wrong pause and it goes), it was removed: 13 of its 14 pauses froze a compile or script an agent was waiting on, and none came within 2 minutes of the Mac swapping.
 
 Holding uses `SIGSTOP` on the copy and anything it started, and starting uses `SIGCONT` on exactly those.
