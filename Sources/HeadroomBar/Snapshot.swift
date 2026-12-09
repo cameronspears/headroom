@@ -18,11 +18,13 @@ func snapshotIfAsked(_ model: Model) {
 private func render(_ model: Model, to path: String) {
     // --hero draws only the top sections: no project or app names, safe for screenshots you publish.
     let view = CommandLine.arguments.contains("--hero")
-        ? AnyView(VStack(alignment: .leading, spacing: Theme.Space.s5) {
+        ? AnyView(VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            FaceplateHeader(model: model)
             MemoryMap(model: model)
             if !model.report.leftovers.isEmpty { LeftoversCard(model: model) }
+            Hairline()
             AgentJobs(model: model)
-        }.padding(Theme.Space.s4).frame(width: 360).background(Theme.surface).foregroundStyle(Theme.ink))
+        }.padding(Theme.Space.s4).frame(width: 368).background(Theme.surface).foregroundStyle(Theme.ink))
         : CommandLine.arguments.contains("--settings") ? AnyView(SettingsView(model: model))
         : AnyView(Panel(model: model))
     let host = NSHostingView(rootView: view)

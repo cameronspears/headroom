@@ -7,6 +7,7 @@ struct HeadroomApp: App {
     @State private var model: Model
 
     init() {
+        Theme.registerFonts()
         let args = CommandLine.arguments
         if args.contains("--install") {
             // Register the login agent; launchd then starts the real, supervised copy.
@@ -76,6 +77,79 @@ enum Health {
         }
     }
     var color: Color { switch self { case .roomy: Theme.success; case .tight: Theme.warning; case .out: Theme.danger } }
+    var tint: Color { switch self { case .roomy: Theme.successTint; case .tight: Theme.warningTint; case .out: Theme.dangerTint } }
+}
+
+/// Miniature meter glyph: a horizontal trough with a cobalt threshold tick — Headroom's own mark.
+struct HeadroomMark: View {
+    var body: some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Theme.surfaceSunken)
+                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(Theme.borderStrong, lineWidth: 1))
+                .frame(width: 16, height: 8)
+            RoundedRectangle(cornerRadius: 1)
+                .fill(Theme.ink)
+                .frame(width: 8, height: 4)
+                .offset(x: 2)
+            Rectangle()
+                .fill(Theme.accent)
+                .frame(width: 2, height: 12)
+                .offset(x: 11)
+        }
+        .frame(width: 16, height: 12)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Top instrument nameplate: brand mark on the left, live status annunciator pill on the right.
+struct FaceplateHeader: View {
+    let model: Model
+
+    var body: some View {
+        HStack(spacing: Theme.Space.s2) {
+            HStack(spacing: Theme.Space.s2) {
+                HeadroomMark()
+                Text("HEADROOM")
+                    .font(.ui(Theme.Size.caption, .semibold))
+                    .tracking(1.0)
+                    .foregroundStyle(Theme.inkMuted)
+                if model.governor == nil {
+                    Text("STANDBY")
+                        .font(.ui(Theme.Size.caption, .medium))
+                        .tracking(0.6)
+                        .foregroundStyle(Theme.inkMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Theme.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                } else if !model.enforcing {
+                    Text("WATCH")
+                        .font(.ui(Theme.Size.caption, .medium))
+                        .tracking(0.6)
+                        .foregroundStyle(Theme.inkMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Theme.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                }
+            }
+            Spacer(minLength: Theme.Space.s2)
+            Label(model.health.word, systemImage: model.health.symbol)
+                .font(.ui(Theme.Size.caption, .semibold))
+                .foregroundStyle(model.health.color)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, Theme.Space.s2)
+                .padding(.vertical, Theme.Space.s1)
+                .background(model.health.tint, in: Capsule())
+                .overlay(Capsule().strokeBorder(model.health.color.opacity(0.28), lineWidth: 1))
+        }
+    }
+}
+
+struct Hairline: View {
+    var body: some View {
+        Rectangle().fill(Theme.border).frame(height: 1)
+    }
 }
 
 struct Panel: View {
@@ -84,26 +158,40 @@ struct Panel: View {
 
     var body: some View {
         let r = model.report
+        let topGroups = Array(r.groups.filter { $0.kind != .other }.prefix(5))
+        let sessions = Array(r.sessions.prefix(5))
         // The middle scrolls once it would push Settings and Quit below the bottom of the screen.
-        let maxMiddle = max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 320)
-        VStack(alignment: .leading, spacing: Theme.Space.s5) {
+        let maxMiddle = max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 340)
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            FaceplateHeader(model: model)
             MemoryMap(model: model)
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.s5) {
+                VStack(alignment: .leading, spacing: Theme.Space.s4) {
                     if !r.leftovers.isEmpty { LeftoversCard(model: model) }
-                    if !model.batches.isEmpty { Batches(batches: model.batches) }
+                    if !model.batches.isEmpty {
+                        Hairline()
+                        Batches(batches: model.batches)
+                    }
+                    Hairline()
                     AgentJobs(model: model)
-                    Chats(model: model, sessions: Array(r.sessions.prefix(5)))
-                    TopUsers(model: model, groups: Array(r.groups.filter { $0.kind != .other }.prefix(5)))
+                    if !sessions.isEmpty || model.closedChats > 0 {
+                        Hairline()
+                        Chats(model: model, sessions: sessions)
+                    }
+                    if !topGroups.isEmpty {
+                        Hairline()
+                        TopUsers(model: model, groups: topGroups)
+                    }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { middleHeight = $0 }
             }
             .frame(height: min(middleHeight, maxMiddle))
             .scrollBounceBehavior(.basedOnSize)
+            Hairline()
             Footer()
         }
         .padding(Theme.Space.s4)
-        .frame(width: 360)
+        .frame(width: 368)
         .background(Theme.surface)
         .background(PinTop())
         .foregroundStyle(Theme.ink)
@@ -139,7 +227,18 @@ struct PinTop: NSViewRepresentable {
     func updateNSView(_ view: Pin, context: Context) {}
 }
 
-// MARK: - Memory map: the whole 16 GB at a glance, and the line Headroom keeps free.
+// MARK: - Calibrated Headroom Meter: the whole Mac's memory as a precision studio instrument.
+
+private struct NeedleCap: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+            p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+            p.closeSubpath()
+        }
+    }
+}
 
 struct MemoryMap: View {
     let model: Model
@@ -150,63 +249,123 @@ struct MemoryMap: View {
         let squeezed = min(s.compressedBytes, s.totalBytes - agent)
         let free = min(s.availableBytes, s.totalBytes - agent - squeezed)
         let apps = s.totalBytes - agent - squeezed - free
+        let totalGB = Int((Double(s.totalBytes) / Double(1 << 30)).rounded())
         // On standby nothing is watched, so agent jobs are unknown, not zero.
         let parts: [(String, String, Color)] = [
             ("Apps", formatBytes(apps), Theme.inkMuted), ("Agent jobs", model.governor == nil ? "—" : formatBytes(agent), Theme.ink),
             ("Squeezed", formatBytes(squeezed), Theme.borderStrong), ("Free", formatBytes(free), Theme.surfaceSunken),
         ]
         let sizes = [apps, agent, squeezed, free]
-        let amount = Text(formatBytes(s.availableBytes)).font(.ui(Theme.Size.hero, .semibold))
-        let freeWord = Text("free").font(.ui(Theme.Size.body)).foregroundStyle(Theme.inkMuted)
-        let state = Label(model.health.word, systemImage: model.health.symbol)
-            .font(.ui(Theme.Size.small, .semibold)).foregroundStyle(model.health.color).lineLimit(1).fixedSize()
+        let holdFraction = 1 - CGFloat(holdLine) / CGFloat(max(s.totalBytes, 1))
 
-        VStack(alignment: .leading, spacing: Theme.Space.s3) {
-            // One line when it fits; with a wide number like "1023 MB" the state moves under it instead of wrapping.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) { amount; freeWord; Spacer(); state }
-                VStack(alignment: .leading, spacing: Theme.Space.s1) {
-                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) { amount; freeWord }
-                    state
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            VStack(alignment: .leading, spacing: Theme.Space.s3) {
+                // Hero readout: big Spears Sans figure grounded against total RAM.
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
+                    Text(formatBytes(s.availableBytes))
+                        .font(.ui(Theme.Size.hero, .bold))
+                        .tracking(-0.8)
+                    Text("free of \(totalGB) GB")
+                        .font(.ui(Theme.Size.small))
+                        .foregroundStyle(Theme.inkMuted)
+                    Spacer(minLength: 0)
                 }
-            }
-            .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .combine)
 
-            GeometryReader { geo in
-                let w = geo.size.width
-                ZStack(alignment: .leading) {
-                    HStack(spacing: 2) {
-                        ForEach(parts.indices, id: \.self) { i in
-                            Rectangle().fill(parts[i].2)
-                                .frame(width: max(0, w * CGFloat(sizes[i]) / CGFloat(s.totalBytes) - 2))
+                // Recessed calibrated meter trough with protected reserve zone and cobalt threshold needle.
+                VStack(spacing: Theme.Space.s1) {
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        let holdX = max(4, min(w - 4, w * holdFraction))
+                        ZStack(alignment: .leading) {
+                            // Sunken trough + tinted headroom reserve zone on the right of the hold line.
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Theme.surfaceSunken)
+                                Rectangle()
+                                    .fill(Theme.accentTint)
+                                    .frame(width: max(0, w - holdX))
+                                    .offset(x: holdX)
+                                HStack(spacing: 2) {
+                                    ForEach(0..<3, id: \.self) { i in
+                                        let segW = w * CGFloat(sizes[i]) / CGFloat(max(s.totalBytes, 1))
+                                        if segW > 0.5 {
+                                            Rectangle().fill(parts[i].2).frame(width: max(1, segW - 2))
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(height: 14)
+                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).strokeBorder(Theme.borderStrong, lineWidth: 1))
+                            .offset(y: 4)
+
+                            // Calibrated cobalt hold-line needle with triangular index cap.
+                            VStack(spacing: 0) {
+                                NeedleCap()
+                                    .fill(Theme.accent)
+                                    .frame(width: 8, height: 5)
+                                Rectangle()
+                                    .fill(Theme.accent)
+                                    .frame(width: 2, height: 18)
+                            }
+                            .offset(x: holdX - 4, y: 0)
                         }
                     }
-                    .frame(height: 12)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Theme.surfaceSunken))
-                    // The edge shows where the bar ends even when most of it is free (3:1 against the panel).
-                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.borderStrong, lineWidth: 1))
-                    // Where holding starts: crowds of agent jobs wait rather than shrink free memory past this line.
-                    Rectangle().fill(Theme.ink).frame(width: 2, height: 20)
-                        .offset(x: w * (1 - CGFloat(holdLine) / CGFloat(s.totalBytes)) - 1)
+                    .frame(height: 24)
+                    .accessibilityHidden(true)
+
+                    // Graduated GB scale ticks positioned at exact 0%, 25%, 50%, 75%, 100% of the meter width.
+                    let ticks = scaleTicks(totalGB: totalGB)
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        ZStack(alignment: .topLeading) {
+                            ForEach(Array(ticks.enumerated()), id: \.offset) { idx, label in
+                                let frac = CGFloat(idx) / CGFloat(max(ticks.count - 1, 1))
+                                let x = frac * w
+                                Rectangle()
+                                    .fill(idx == 0 || idx == ticks.count - 1 ? Theme.borderStrong : Theme.border)
+                                    .frame(width: 1, height: 4)
+                                    .offset(x: idx == ticks.count - 1 ? w - 1 : x)
+                                Text(label)
+                                    .font(.ui(Theme.Size.caption))
+                                    .foregroundStyle(Theme.inkMuted)
+                                    .fixedSize()
+                                    .position(
+                                        x: idx == 0 ? 5 : idx == ticks.count - 1 ? w - 17 : x,
+                                        y: 13
+                                    )
+                            }
+                        }
+                    }
+                    .frame(height: 20)
+                    .accessibilityHidden(true)
+                }
+
+                Hairline()
+
+                Grid(alignment: .leading, horizontalSpacing: Theme.Space.s4, verticalSpacing: Theme.Space.s2) {
+                    GridRow { legend(parts[0]); legend(parts[1]) }
+                    GridRow { legend(parts[2]); legend(parts[3]) }
                 }
             }
-            .frame(height: 20)
-            .accessibilityHidden(true)
-
-            Grid(alignment: .leading, horizontalSpacing: Theme.Space.s4, verticalSpacing: Theme.Space.s1) {
-                GridRow { legend(parts[0]); legend(parts[1]) }
-                GridRow { legend(parts[2]); legend(parts[3]) }
-            }
+            .padding(Theme.Space.s3)
+            .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.border, lineWidth: 1))
 
             Text(footnote(s)).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
+    private func scaleTicks(totalGB: Int) -> [String] {
+        guard totalGB >= 4 else { return ["0", "\(totalGB) GB"] }
+        let q = totalGB / 4
+        return ["0", "\(q)", "\(q * 2)", "\(q * 3)", "\(totalGB) GB"]
+    }
+
     private func legend(_ p: (String, String, Color)) -> some View {
         HStack(spacing: Theme.Space.s2) {
-            RoundedRectangle(cornerRadius: 2).fill(p.2).frame(width: 12, height: 12)
+            RoundedRectangle(cornerRadius: 2).fill(p.2).frame(width: 10, height: 10)
                 .overlay(RoundedRectangle(cornerRadius: 2).stroke(Theme.borderStrong, lineWidth: p.0 == "Free" ? 1 : 0))
             Text(p.0).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
             Text(p.1).font(.ui(Theme.Size.small, .medium))
@@ -273,6 +432,7 @@ struct LeftoversCard: View {
         }
         .padding(Theme.Space.s3)
         .background(Theme.warningTint, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.warning.opacity(0.35), lineWidth: 1))
     }
 }
 
@@ -472,16 +632,27 @@ struct SettingsView: View {
     let model: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s5) {
+        VStack(alignment: .leading, spacing: Theme.Space.s4) {
+            HStack(spacing: Theme.Space.s2) {
+                HeadroomMark()
+                Text("HEADROOM · SETTINGS")
+                    .font(.ui(Theme.Size.caption, .semibold))
+                    .tracking(1.0)
+                    .foregroundStyle(Theme.inkMuted)
+            }
+            Hairline()
             setting("Hold back crowds",
                     "When an agent starts many copies of something at once, extra copies wait until there's memory for them, instead of pushing your Mac into swap. Your own sessions and single jobs are never held. Off means Headroom only watches and writes what it would do to ~/Library/Logs/Headroom.log.",
                     Binding(get: { model.enforcing }, set: { model.enforcing = $0 }))
+            Hairline()
             setting("Close finished chats",
                     "Close a Claude chat 30 minutes after it finishes, if nothing it started is still running. It reopens with its full history when you click it, after a second or two. While closed, it can't be reached from your phone.",
                     Binding(get: { model.closeChats }, set: { model.closeChats = $0 }))
+            Hairline()
             setting("Stop leftovers automatically",
                     "When memory gets tight, stop dev processes that have sat idle for 10 minutes after whatever started them closed.",
                     Binding(get: { model.autopilot }, set: { model.autopilot = $0 }))
+            Hairline()
             setting("Keep Headroom running",
                     "Start at login, and restart within seconds if Headroom ever crashes, so a waiting job is never left paused. Turning this off quits Headroom now.",
                     Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
@@ -568,11 +739,12 @@ struct TokenSwitch: ToggleStyle {
                 HStack(spacing: Theme.Space.s3) {
                     configuration.label.frame(maxWidth: .infinity, alignment: .leading)
                     ZStack(alignment: on ? .trailing : .leading) {
-                        Capsule().fill(on ? Theme.ink : Theme.surfaceSunken)
+                        Capsule().fill(on ? Theme.accent : Theme.surfaceSunken)
                             .overlay(Capsule().strokeBorder(Theme.borderStrong, lineWidth: on ? 0 : 1))
-                        Circle().fill(on ? Theme.surface : Theme.borderStrong).padding(3)
+                        Circle().fill(on ? Theme.onAccent : Theme.borderStrong).padding(3)
                     }
                     .frame(width: 36, height: 20)
+                    .padding(.trailing, 1)
                 }
                 .frame(minHeight: 24)
                 .contentShape(Rectangle())

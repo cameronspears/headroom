@@ -7,6 +7,10 @@ let package = Package(
     targets: [
         .target(name: "HeadroomCore"),
         .executableTarget(name: "headroom", dependencies: ["HeadroomCore"]),
-        .executableTarget(name: "HeadroomBar", dependencies: ["HeadroomCore"]),
+        .executableTarget(
+            name: "HeadroomBar",
+            dependencies: ["HeadroomCore"],
+            resources: [.copy("Resources/Fonts")]
+        ),
     ]
 )
