@@ -139,9 +139,9 @@ struct FaceplateHeader: View {
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, Theme.Space.s2)
-                .padding(.vertical, Theme.Space.s1)
-                .background(model.health.tint, in: Capsule())
-                .overlay(Capsule().strokeBorder(model.health.color.opacity(0.28), lineWidth: 1))
+                .padding(.vertical, 3)
+                .background(model.health.tint, in: Theme.fillet(Theme.Radius.sm))
+                .overlay(Theme.fillet(Theme.Radius.sm).strokeBorder(model.health.color.opacity(0.28), lineWidth: 1))
         }
     }
 }
@@ -742,15 +742,12 @@ struct TokenSwitch: ToggleStyle {
                     configuration.label.frame(maxWidth: .infinity, alignment: .leading)
                     ZStack(alignment: on ? .trailing : .leading) {
                         Capsule().fill(on ? Theme.accent : Theme.surfaceSunken)
-                            .overlay(Capsule().strokeBorder(Theme.borderStrong, lineWidth: on ? 0 : 1))
-                        Circle().fill(on ? Theme.onAccent : Theme.borderStrong)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(Theme.bevelTop, lineWidth: on ? 0 : 0.75)
-                            )
+                            .overlay(Capsule().strokeBorder(on ? Theme.accentBorder : Theme.borderStrong, lineWidth: 1))
+                        Circle().fill(on ? Theme.onAccent : Theme.ink)
+                            .frame(width: 16, height: 16)
                             .padding(3)
                     }
-                    .frame(width: 36, height: 20)
+                    .frame(width: 40, height: 22)
                     .padding(.trailing, 2)
                 }
                 .frame(minHeight: 24)
@@ -763,8 +760,8 @@ struct TokenSwitch: ToggleStyle {
     }
 }
 
-/// Tactile machined primary button: Glacier blue accent with continuous fillet,
-/// subtle top inner highlight (`--bevel-top`), and physical 2px bottom lip (`--shadow-press-accent`).
+/// Tactile machined primary button: Glacier blue accent with Spears squircle fillet,
+/// crisp 1px border, subtle top inner highlight (`--bevel-top`), and physical 2px bottom lip (`--shadow-press-accent`).
 struct PrimaryButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         BodyView(configuration: configuration)
@@ -780,8 +777,8 @@ struct PrimaryButton: ButtonStyle {
             configuration.label
                 .font(.ui(Theme.Size.small, .semibold))
                 .foregroundStyle(Theme.onAccent)
-                .padding(.horizontal, Theme.Space.s3)
-                .frame(minHeight: 32)
+                .padding(.horizontal, Theme.Space.s4)
+                .frame(minHeight: 36)
                 .background(
                     ZStack {
                         if !pressed {
@@ -805,6 +802,7 @@ struct PrimaryButton: ButtonStyle {
                         )
                         .padding(1)
                 )
+                .overlay(shape.strokeBorder(Theme.accentBorder, lineWidth: 1))
                 .offset(y: pressed ? 1 : 0)
                 .scaleEffect(pressed ? 0.985 : 1)
                 .animation(Theme.motionMicro(reduceMotion), value: pressed)
@@ -812,8 +810,8 @@ struct PrimaryButton: ButtonStyle {
     }
 }
 
-/// Tactile machined secondary button: crisp 1px `--border-strong` edge, top inner highlight,
-/// and physical 2px bottom lip (`--shadow-press`) that depresses on click.
+/// Tactile machined secondary button: 32px dense desktop height, Spears squircle fillet,
+/// crisp 1px `--border-strong` edge, top inner highlight, and physical 2px bottom lip (`--shadow-press`).
 struct QuietButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         BodyView(configuration: configuration)
@@ -827,9 +825,9 @@ struct QuietButton: ButtonStyle {
             let pressed = configuration.isPressed
             let shape = Theme.fillet(Theme.Radius.button)
             configuration.label
-                .font(.ui(Theme.Size.small))
-                .padding(.horizontal, Theme.Space.s2)
-                .frame(minHeight: 24)
+                .font(.ui(Theme.Size.small, .semibold))
+                .padding(.horizontal, Theme.Space.s3)
+                .frame(minHeight: 32)
                 .background(
                     ZStack {
                         if !pressed {

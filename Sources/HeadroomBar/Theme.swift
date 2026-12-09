@@ -41,6 +41,7 @@ enum Theme {
     static let bevelAccent = Color(light: 0xFFFFFF, lightAlpha: 0.22, dark: 0xFFFFFF, darkAlpha: 0.28)
     static let pressLip = Color(light: 0x141B1F, lightAlpha: 0.16, dark: 0x000000, darkAlpha: 0.55)
     static let pressLipAccent = Color(light: 0x11445E, dark: 0x4489A8)
+    static let accentBorder = Color(light: 0x151515, lightAlpha: 0.16, dark: 0xFFFFFF, darkAlpha: 0.14)
     static let shadowNear = Color(light: 0x141B1F, lightAlpha: 0.03, dark: 0x000000, darkAlpha: 0.35)
     static let shadowMid = Color(light: 0x141B1F, lightAlpha: 0.04, dark: 0x000000, darkAlpha: 0.28)
     static let shadowFar = Color(light: 0x141B1F, lightAlpha: 0.05, dark: 0x000000, darkAlpha: 0.22)
@@ -62,8 +63,9 @@ enum Theme {
         static func nested(outer: CGFloat, inset: CGFloat) -> CGFloat { max(2, outer - inset) }
     }
 
-    static func fillet(_ radius: CGFloat) -> RoundedRectangle {
-        RoundedRectangle(cornerRadius: radius, style: .continuous)
+    /// True CSS `corner-shape: squircle` (`superellipse(2)`, x⁴ + y⁴ = 1).
+    static func fillet(_ radius: CGFloat) -> Squircle {
+        Squircle(radius: radius)
     }
 
     /// Asymmetric motion choreography (Emil Kowalski + Apple HIG): exits ~25% faster than enters.
@@ -124,6 +126,49 @@ extension Color {
         self.init(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? rgba(dark, darkAlpha) : rgba(light, lightAlpha)
         })
+    }
+}
+
+/// CSS `corner-shape: squircle` (`superellipse(2)`, exponent n = 4: |x/r|⁴ + |y/r|⁴ = 1).
+/// Matches the Spears System container curve rather than circular arcs or standard SwiftUI continuous rects.
+struct Squircle: InsettableShape {
+    var radius: CGFloat
+    var insetAmount: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> Squircle {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let box = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard box.width > 0, box.height > 0 else { return Path() }
+        let r = max(0, min(radius - insetAmount, min(box.width, box.height) / 2))
+        guard r > 0.25 else { return Path(box) }
+
+        let steps = 16
+        let minX = box.minX, maxX = box.maxX, minY = box.minY, maxY = box.maxY
+        var path = Path()
+
+        // Parametric superellipse(2): x = r * cos(t)^0.5, y = r * sin(t)^0.5 -> (x/r)^4 + (y/r)^4 = 1.
+        func corner(cx: CGFloat, cy: CGFloat, sx: CGFloat, sy: CGFloat, from a0: Double, to a1: Double, start: Bool) {
+            for i in 0...steps {
+                let t = a0 + (a1 - a0) * Double(i) / Double(steps)
+                let dx = r * CGFloat(pow(max(0, cos(t)), 0.5)) * sx
+                let dy = r * CGFloat(pow(max(0, sin(t)), 0.5)) * sy
+                let pt = CGPoint(x: cx + dx, y: cy + dy)
+                if start && i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+        }
+
+        // Top-right -> bottom-right -> bottom-left -> top-left
+        corner(cx: maxX - r, cy: minY + r, sx: 1, sy: -1, from: .pi / 2, to: 0, start: true)
+        corner(cx: maxX - r, cy: maxY - r, sx: 1, sy: 1, from: 0, to: .pi / 2, start: false)
+        corner(cx: minX + r, cy: maxY - r, sx: -1, sy: 1, from: .pi / 2, to: 0, start: false)
+        corner(cx: minX + r, cy: minY + r, sx: -1, sy: -1, from: 0, to: .pi / 2, start: false)
+        path.closeSubpath()
+        return path
     }
 }
 
