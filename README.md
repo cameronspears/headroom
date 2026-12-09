@@ -15,7 +15,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
-  <img src="docs/hero-light.png" width="368" alt="Headroom's menu bar panel showing 2.6 GB free of 16 GB on a calibrated memory meter with a cobalt threshold needle, one leftover node process holding 413 MB with a Stop leftovers button, and six blender jobs (1 running, 5 waiting).">
+  <img src="docs/hero-light.png" width="368" alt="Headroom's menu bar panel showing 2.6 GB free of 16 GB on a calibrated memory meter with a glacier blue threshold needle, one leftover node process holding 413 MB with a Stop leftovers button, and six blender jobs (1 running, 5 waiting).">
 </picture>
 
 </div>
@@ -57,7 +57,7 @@ Adds one `PreToolUse` entry to `~/.claude/settings.json` and keeps a backup as `
 
 ## What it does
 
-- **Calibrated memory map:** One live number in your menu bar for how much RAM is truly free, plus a graduated GB meter showing Apps, Agent jobs, Squeezed, Free, and the cobalt hold line. Memory is grouped by project, app, and Claude chat name—not 40 raw `node` rows.
+- **Calibrated memory map:** One live number in your menu bar for how much RAM is truly free, plus a graduated GB meter showing Apps, Agent jobs, Squeezed, Free, and the glacier blue hold line. Memory is grouped by project, app, and Claude chat name—not 40 raw `node` rows.
 - **Holds back crowds automatically:** Spots bursts of copies started together (48 `claude -p` workers, 8 Blenders, parallel test pools) and lets extra copies start only when memory fits. Single jobs and your own sessions are never paused.
 - **Runs batches at peak speed (`headroom run`):** Learns each job's peak memory, CPU cores, and fastest batch size—because running 2 or 3 renders at once often finishes faster than 8 fighting over the chip.
 - **Closes finished Claude chats:** Closes idle Claude desktop chats 30 minutes after they finish (and only when nothing they started is still running). Clicking a closed chat in Claude reopens it with its full history in ~1.5 s. Terminal chats are never closed.
@@ -220,7 +220,7 @@ bench/prove.sh          # full suite (~20 min)
 Headroom's menu bar panel and Settings window are styled as a **precision studio instrument** inspired by Braun tape decks and Teenage Engineering hardware:
 
 - **Typography:** Set in [**Spears Sans**](https://github.com/cameronspears/spears-sans) (Regular, Medium, SemiBold, Bold bundled in `Headroom.app`) with tabular numerals (`tnum`), slashed zeros (`0`), and flagged `1`s so live memory figures never jitter or blur.
-- **Palette & contrast:** Warm matte anodized-aluminum neutrals (`#F5F4F0` light / `#121210` dark) paired with a single **instrument cobalt** accent (`#1B56C4` light / `#6BA3FF` dark). All 32 text, status, and control pairs in [Theme.swift](Sources/HeadroomBar/Theme.swift) are measured to pass WCAG AA/AAA in both light and dark modes, with status always shown by word + icon shape + color and no text smaller than 12 pt.
+- **Palette & contrast:** Built on the **Spears System** (Glacier × Paul Tol): low-glare chalk mist (`#F1F3F2`) in Daylight and anti-halation basalt slate (`#13171A`) in Twilight, paired with a single **Glacier blue** accent (`#1B658A` light / `#7AC4E6` dark) and colorblind-safe status pairs (Pine teal, Larch amber, Alpenglow rose). Every text, status, and control pair in [Theme.swift](Sources/HeadroomBar/Theme.swift) passes WCAG 2.2 AA/AAA and APCA (`|Lc| ≥ 75` body, `≥ 60` muted/tags) in both themes, with machined top bevels, physical 2 px button lips, continuous squircle fillets, and no text smaller than 12 pt.
 
 ---
 

@@ -80,15 +80,15 @@ enum Health {
     var tint: Color { switch self { case .roomy: Theme.successTint; case .tight: Theme.warningTint; case .out: Theme.dangerTint } }
 }
 
-/// Miniature meter glyph: a horizontal trough with a cobalt threshold tick — Headroom's own mark.
+/// Miniature meter glyph: a horizontal trough with a Glacier blue threshold tick — Headroom's own mark.
 struct HeadroomMark: View {
     var body: some View {
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 2)
+            Theme.fillet(2)
                 .fill(Theme.surfaceSunken)
-                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(Theme.borderStrong, lineWidth: 1))
+                .overlay(Theme.fillet(2).strokeBorder(Theme.borderStrong, lineWidth: 1))
                 .frame(width: 16, height: 8)
-            RoundedRectangle(cornerRadius: 1)
+            Theme.fillet(1)
                 .fill(Theme.ink)
                 .frame(width: 8, height: 4)
                 .offset(x: 2)
@@ -121,7 +121,7 @@ struct FaceplateHeader: View {
                         .foregroundStyle(Theme.inkMuted)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Theme.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                        .background(Theme.surfaceSunken, in: Theme.fillet(Theme.Radius.sm))
                 } else if !model.enforcing {
                     Text("WATCH")
                         .font(.ui(Theme.Size.caption, .medium))
@@ -129,7 +129,7 @@ struct FaceplateHeader: View {
                         .foregroundStyle(Theme.inkMuted)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Theme.surfaceSunken, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                        .background(Theme.surfaceSunken, in: Theme.fillet(Theme.Radius.sm))
                 }
             }
             Spacer(minLength: Theme.Space.s2)
@@ -183,6 +183,8 @@ struct Panel: View {
                         TopUsers(model: model, groups: topGroups)
                     }
                 }
+                .padding(.top, 2)
+                .padding(.bottom, 6)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { middleHeight = $0 }
             }
             .frame(height: min(middleHeight, maxMiddle))
@@ -272,7 +274,7 @@ struct MemoryMap: View {
                 }
                 .accessibilityElement(children: .combine)
 
-                // Recessed calibrated meter trough with protected reserve zone and cobalt threshold needle.
+                // Recessed calibrated meter trough with protected reserve zone and Glacier blue threshold needle.
                 VStack(spacing: Theme.Space.s1) {
                     GeometryReader { geo in
                         let w = geo.size.width
@@ -295,11 +297,11 @@ struct MemoryMap: View {
                                 }
                             }
                             .frame(height: 14)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).strokeBorder(Theme.borderStrong, lineWidth: 1))
+                            .clipShape(Theme.fillet(Theme.Radius.sm))
+                            .overlay(Theme.fillet(Theme.Radius.sm).strokeBorder(Theme.borderStrong, lineWidth: 1))
                             .offset(y: 4)
 
-                            // Calibrated cobalt hold-line needle with triangular index cap.
+                            // Calibrated Glacier blue hold-line needle with triangular index cap.
                             VStack(spacing: 0) {
                                 NeedleCap()
                                     .fill(Theme.accent)
@@ -349,8 +351,7 @@ struct MemoryMap: View {
                 }
             }
             .padding(Theme.Space.s3)
-            .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.border, lineWidth: 1))
+            .spearsCard()
 
             Text(footnote(s)).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -365,8 +366,8 @@ struct MemoryMap: View {
 
     private func legend(_ p: (String, String, Color)) -> some View {
         HStack(spacing: Theme.Space.s2) {
-            RoundedRectangle(cornerRadius: 2).fill(p.2).frame(width: 10, height: 10)
-                .overlay(RoundedRectangle(cornerRadius: 2).stroke(Theme.borderStrong, lineWidth: p.0 == "Free" ? 1 : 0))
+            Theme.fillet(2).fill(p.2).frame(width: 10, height: 10)
+                .overlay(Theme.fillet(2).stroke(Theme.borderStrong, lineWidth: p.0 == "Free" ? 1 : 0))
             Text(p.0).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
             Text(p.1).font(.ui(Theme.Size.small, .medium))
                 .accessibilityLabel(p.1 == "—" ? "not watched" : p.1)
@@ -431,8 +432,7 @@ struct LeftoversCard: View {
             }
         }
         .padding(Theme.Space.s3)
-        .background(Theme.warningTint, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).strokeBorder(Theme.warning.opacity(0.35), lineWidth: 1))
+        .spearsCard(fill: Theme.warningTint, border: Theme.warning.opacity(0.35))
     }
 }
 
@@ -565,7 +565,9 @@ struct TopUsers: View {
         let isOpen = open.contains(g.id)
         return VStack(alignment: .leading, spacing: Theme.Space.s1) {
             Button {
-                withAnimation(Theme.motion(reduceMotion)) { open.formSymmetricDifference([g.id]) }
+                withAnimation(isOpen ? Theme.motionExit(reduceMotion) : Theme.motionEnter(reduceMotion)) {
+                    open.formSymmetricDifference([g.id])
+                }
             } label: {
                 HStack(spacing: Theme.Space.s2) {
                     Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
@@ -735,16 +737,21 @@ struct TokenSwitch: ToggleStyle {
 
         var body: some View {
             let on = configuration.isOn
-            Button { withAnimation(Theme.motion(reduceMotion)) { configuration.isOn.toggle() } } label: {
+            Button { withAnimation(Theme.motionMicro(reduceMotion)) { configuration.isOn.toggle() } } label: {
                 HStack(spacing: Theme.Space.s3) {
                     configuration.label.frame(maxWidth: .infinity, alignment: .leading)
                     ZStack(alignment: on ? .trailing : .leading) {
                         Capsule().fill(on ? Theme.accent : Theme.surfaceSunken)
                             .overlay(Capsule().strokeBorder(Theme.borderStrong, lineWidth: on ? 0 : 1))
-                        Circle().fill(on ? Theme.onAccent : Theme.borderStrong).padding(3)
+                        Circle().fill(on ? Theme.onAccent : Theme.borderStrong)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Theme.bevelTop, lineWidth: on ? 0 : 0.75)
+                            )
+                            .padding(3)
                     }
                     .frame(width: 36, height: 20)
-                    .padding(.trailing, 1)
+                    .padding(.trailing, 2)
                 }
                 .frame(minHeight: 24)
                 .contentShape(Rectangle())
@@ -756,26 +763,101 @@ struct TokenSwitch: ToggleStyle {
     }
 }
 
-/// The one accent on the screen. Dark text on the accent, because white on orange fails contrast.
+/// Tactile machined primary button: Glacier blue accent with continuous fillet,
+/// subtle top inner highlight (`--bevel-top`), and physical 2px bottom lip (`--shadow-press-accent`).
 struct PrimaryButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.ui(Theme.Size.small, .semibold))
-            .foregroundStyle(Theme.onAccent)
-            .padding(.horizontal, Theme.Space.s3)
-            .frame(minHeight: 32)
-            .background(Theme.accent.opacity(configuration.isPressed ? 0.8 : 1), in: RoundedRectangle(cornerRadius: Theme.Radius.button))
+        BodyView(configuration: configuration)
+    }
+
+    private struct BodyView: View {
+        let configuration: Configuration
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let pressed = configuration.isPressed
+            let shape = Theme.fillet(Theme.Radius.button)
+            configuration.label
+                .font(.ui(Theme.Size.small, .semibold))
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, Theme.Space.s3)
+                .frame(minHeight: 32)
+                .background(
+                    ZStack {
+                        if !pressed {
+                            shape.fill(Theme.pressLipAccent).offset(y: 2)
+                        }
+                        shape.fill(Theme.accent)
+                    }
+                )
+                .overlay(
+                    Theme.fillet(Theme.Radius.button - 1)
+                        .strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Theme.bevelAccent, location: 0),
+                                    .init(color: Theme.bevelAccent.opacity(0), location: 0.35),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                        .padding(1)
+                )
+                .offset(y: pressed ? 1 : 0)
+                .scaleEffect(pressed ? 0.985 : 1)
+                .animation(Theme.motionMicro(reduceMotion), value: pressed)
+        }
     }
 }
 
+/// Tactile machined secondary button: crisp 1px `--border-strong` edge, top inner highlight,
+/// and physical 2px bottom lip (`--shadow-press`) that depresses on click.
 struct QuietButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.ui(Theme.Size.small))
-            .padding(.horizontal, Theme.Space.s2)
-            .frame(minHeight: 24)
-            .background(configuration.isPressed ? Theme.surfaceSunken : Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.button))
-            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.button).stroke(Theme.borderStrong, lineWidth: 1))
+        BodyView(configuration: configuration)
+    }
+
+    private struct BodyView: View {
+        let configuration: Configuration
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let pressed = configuration.isPressed
+            let shape = Theme.fillet(Theme.Radius.button)
+            configuration.label
+                .font(.ui(Theme.Size.small))
+                .padding(.horizontal, Theme.Space.s2)
+                .frame(minHeight: 24)
+                .background(
+                    ZStack {
+                        if !pressed {
+                            shape.fill(Theme.pressLip).offset(y: 2)
+                        }
+                        shape.fill(pressed ? Theme.surfaceSunken : Theme.surfaceRaised)
+                    }
+                )
+                .overlay(
+                    Theme.fillet(Theme.Radius.button - 1)
+                        .strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Theme.bevelButton, location: 0),
+                                    .init(color: Theme.bevelButton.opacity(0), location: 0.35),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                        .padding(1)
+                )
+                .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 1))
+                .offset(y: pressed ? 1 : 0)
+                .scaleEffect(pressed ? 0.985 : 1)
+                .animation(Theme.motionMicro(reduceMotion), value: pressed)
+        }
     }
 }
 
