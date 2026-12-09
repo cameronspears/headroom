@@ -58,6 +58,8 @@ final class Model {
     /// The governor: holds crowds back so the Mac never swaps. nil while another copy (an older Headroom
     /// still quitting during an update, or `headroom govern`) holds it; Headroom keeps trying every 2 seconds.
     private(set) var governor: Governor?
+    var demoActive = false
+    var isGoverning: Bool { governor != nil || demoActive }
     var agentJobs: [Governor.Job] = []
     var batches: [Runner.Status] = []
     /// What the menu bar shows. From the governor's reading every 0.1 s when it runs, so it never lags;

@@ -114,7 +114,7 @@ struct FaceplateHeader: View {
                     .font(.ui(Theme.Size.caption, .semibold))
                     .tracking(1.0)
                     .foregroundStyle(Theme.inkMuted)
-                if model.governor == nil {
+                if !model.isGoverning {
                     Text("STANDBY")
                         .font(.ui(Theme.Size.caption, .medium))
                         .tracking(0.6)
@@ -252,7 +252,7 @@ struct MemoryMap: View {
         let totalGB = Int((Double(s.totalBytes) / Double(1 << 30)).rounded())
         // On standby nothing is watched, so agent jobs are unknown, not zero.
         let parts: [(String, String, Color)] = [
-            ("Apps", formatBytes(apps), Theme.inkMuted), ("Agent jobs", model.governor == nil ? "—" : formatBytes(agent), Theme.ink),
+            ("Apps", formatBytes(apps), Theme.inkMuted), ("Agent jobs", !model.isGoverning ? "—" : formatBytes(agent), Theme.ink),
             ("Squeezed", formatBytes(squeezed), Theme.borderStrong), ("Free", formatBytes(free), Theme.surfaceSunken),
         ]
         let sizes = [apps, agent, squeezed, free]
@@ -483,7 +483,7 @@ struct AgentJobs: View {
 
         VStack(alignment: .leading, spacing: Theme.Space.s2) {
             SectionTitle(title: "Agent jobs", detail: waiting > 0 ? "\(waiting) \(waitWord)" : nil)
-            if model.governor == nil {
+            if !model.isGoverning {
                 Text("Another Headroom is already running, so this one is standing by.")
                     .font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
             } else if kinds.isEmpty {
