@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -99,11 +98,11 @@ public final class Profiles {
     /// teach "this job is small", and one freak run doesn't mark a program heavy forever. Returns true the first time a kind of job is learned.
     @discardableResult
     public func record(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double = 0,
-                       command: String? = nil, folder: String? = nil) -> Bool {
+                       folder: String? = nil) -> Bool {
         // More cores than this Mac has is a counting error, never a measurement: one wrapped counter taught "72 billion".
         let cores = cores.flatMap { $0 <= Self.cores ? $0 : nil }
         if peak >= Governor.heavyBytes {
-            appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited, command: command, folder: folder)
+            appendHistory(signature, peak: peak, cores: cores, seconds: seconds, waited: waited, folder: folder)
         }
         let isNew = entries[signature] == nil
         change(signature) { e in
@@ -155,22 +154,16 @@ public final class Profiles {
     }
     private var pending: [(String, (inout Entry?) -> Void)] = []
 
-    /// History lines are written off the caller's thread: reading a repo's state takes git a moment, and the
-    /// watcher's tick must not wait on it (a late tick sees crowd copies too old to hold).
+    /// History lines are written off the caller's thread: the watcher's tick must not wait on the disk
+    /// (a late tick sees crowd copies too old to hold).
     private let historyQueue = DispatchQueue(label: "headroom.history", qos: .background)
 
     private func appendHistory(_ signature: String, peak: UInt64, cores: Double?, seconds: Double, waited: Double,
-                               command: String?, folder: String?) {
+                               folder: String?) {
         let at = Date().timeIntervalSince1970
         historyQueue.async {
             var line: [String: Any] = ["at": at, "job": signature, "peak": peak, "cores": cores ?? 0, "ran": seconds, "waited": waited]
-            // Which command, on which exact code: two lines with the same "cmd" and "code" did the same work twice.
-            // The command is stored as a hash, so a token on a command line never lands in this file.
-            if let command { line["cmd"] = CodeVersion.hash(command) }
-            if let folder {
-                line["dir"] = folder
-                if let code = CodeVersion.of(folder) { line["code"] = code }
-            }
+            if let folder { line["dir"] = folder }
             guard var data = try? JSONSerialization.data(withJSONObject: line) else { return }
             data.append(0x0A)
             let url = Governor.stateDir.appendingPathComponent("history.jsonl")
@@ -232,66 +225,5 @@ public final class Profiles {
 
     public var all: [(signature: String, peak: UInt64, runs: Int, cores: Double?, seconds: Double?)] {
         entries.map { ($0.key, $0.value.peak, $0.value.runs, $0.value.cores, $0.value.seconds) }.sorted { $0.peak > $1.peak }
-    }
-}
-
-/// The exact code a job ran on, as one short key: the commit, plus every uncommitted change and new file.
-/// The same code in two worktrees gets the same key, so work repeated across agents shows up as a repeat.
-/// Only reads: git is told not to refresh its index, so it never takes a lock another agent's git is waiting on.
-/// New files are read only up to 1 MB each; bigger ones count by name and size. Code is small, and reading every
-/// render a batch had written so far, after each job, made the work grow with the square of the batch.
-enum CodeVersion {
-    static func hash(_ s: String) -> String { hash(Data(s.utf8)) }
-    static func hash(_ d: Data) -> String { SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined() }
-
-    /// Plumbing only: `git diff` rewrites the index when a file was edited and changed back, even with
-    /// GIT_OPTIONAL_LOCKS=0. A changed file counts only if its content differs from the commit's.
-    /// Names come unquoted (core.quotePath=false): quoted, `café.txt` was never found and its edits never counted.
-    /// Changed files are hashed in one git call against the commit's own blob (from the raw diff): one call each took
-    /// 11 ms a file, and a formatter touching 2,000 files passed the 10-second limit. Links, folders and submodules
-    /// count by what they point at; hashing them stopped the whole script.
-    static let script = """
-        cd "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null && git rev-parse HEAD || exit 1
-        t=$(mktemp -d) || exit 1; trap 'rm -rf "$t"' EXIT; tab=$(printf '\\t')
-        git -c core.quotePath=false diff-index HEAD | while IFS="$tab" read -r meta f; do
-          set -- $meta
-          if [ "$2" = 160000 ]; then printf 'module %s %s\\n' "$(git -C "$f" rev-parse HEAD 2>/dev/null)" "$f"
-          elif [ -L "$f" ]; then printf 'link %s %s\\n' "$(readlink "$f")" "$f"
-          elif [ -f "$f" ]; then printf '%s\\n' "$3" >> "$t/old"; printf '%s\\n' "$f" >> "$t/paths"
-          else printf 'deleted %s\\n' "$f"; fi
-        done
-        if [ -s "$t/paths" ]; then
-          git hash-object --stdin-paths < "$t/paths" > "$t/new" || exit 1
-          paste -d "$tab" "$t/old" "$t/new" "$t/paths" | awk -F "$tab" '$1 != $2 { print $2 " " $3 }'
-        fi
-        git -c core.quotePath=false ls-files -o --exclude-standard | while IFS= read -r p; do
-          if [ -L "$p" ]; then printf 'link %s %s\\n' "$(readlink "$p")" "$p"
-          elif [ -f "$p" ]; then printf '%s\\0' "$p" >> "$t/u"
-          else printf 'other %s\\n' "$p"; fi
-        done
-        [ -s "$t/u" ] || exit 0
-        xargs -0 stat -f '%z %N' -- < "$t/u"
-        xargs -0 stat -f '%z %N' -- < "$t/u" | awk '$1 <= 1048576 { sub(/^[0-9]+ /, ""); print }' | git hash-object --stdin-paths
-        """
-
-    /// Nil outside a git repo, or if git takes more than 10 seconds (a huge untracked build folder).
-    static func of(_ folder: String) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script]
-        p.currentDirectoryURL = URL(fileURLWithPath: folder)
-        p.environment = ProcessInfo.processInfo.environment.merging(["GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"]) { $1 }
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        p.standardInput = FileHandle.nullDevice
-        p.qualityOfService = .background
-        guard (try? p.run()) != nil else { return nil }
-        let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timer)
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        timer.cancel()
-        return p.terminationStatus == 0 && !data.isEmpty ? hash(data) : nil
     }
 }

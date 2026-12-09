@@ -375,17 +375,6 @@ touch -t 202601010000 "$T/results.json"
 cd "$T" && stale=$("$H" run --expect "$T/results.json" -- true 2>&1); fresh=$("$H" run --expect "$T/results.json" -- "echo ok > results.json" 2>&1); cd "$ROOT"
 echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 failed" \
     && pass "8d stale results: a job that left an old results file failed; one that wrote it passed" || fail "8d stale results: $(echo "$stale" | tail -1) / $(echo "$fresh" | tail -1)"
-# Work done twice is found: the same command on the same code in two worktrees shares a key, an edit changes it,
-# and reading the code never writes git's index (another agent's git may be waiting on its lock).
-( cd "$T" && git init -q cv1 && cd cv1 && echo one > f && git add f && git -c user.name=p -c user.email=p@p commit -qm x && cd .. && git clone -q cv1 cv2 ) 
-idx=$(stat -f %m "$T/cv2/.git/index"); big='python3 -c "b=bytearray(200<<20); b[::4096]=b\"x\"*len(b[::4096]); import time; time.sleep(1)"'
-reps() { "$H" report | sed -n "s/^Repeats: \([0-9]*\) of.*/\1/p"; }; r0=$(reps)
-for d in cv1 cv2 edit; do [ $d = edit ] && { echo two > "$T/cv2/f"; echo one > "$T/cv2/f"; echo new > "$T/cv2/ç.txt"; d=cv2; }; (cd "$T/$d" && "$H" run -- "$big" >/dev/null 2>&1); done
-codes=$(grep -o '"code":"[0-9a-f]*"' "$T/history.jsonl" | tail -3 | cut -d'"' -f4 | tr '\n' ' ')
-set -- $codes
-[ "$#" = 3 ] && [ "$1" = "$2" ] && [ "$2" != "$3" ] && [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && [ "$(reps)" = "$(( ${r0:-0} + 1 ))" ] \
-    && pass "8e repeats: same command on the same code in two worktrees counted as 1 repeat; a new file changed the key; git's index untouched" \
-    || fail "8e repeats: codes='$codes' index $( [ "$idx" = "$(stat -f %m "$T/cv2/.git/index")" ] && echo untouched || echo WRITTEN ) repeats before ${r0:-0}, after $(reps), expected one more"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
 python3 - "$T" <<'PY'

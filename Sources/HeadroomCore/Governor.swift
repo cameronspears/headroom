@@ -340,7 +340,7 @@ public final class Governor {
             if old.peak >= Profiles.worthLearning, old.growthPerSec < Self.growing {
                 let cores = old.runSeconds > 0.5 ? Double(old.cpuNanos) / 1e9 / old.runSeconds : nil
                 if profiles.record(old.signature, peak: old.peak, cores: cores, seconds: old.runSeconds,
-                                   waited: old.waitSeconds, command: old.args.joined(separator: " "), folder: old.folder), old.peak >= Self.heavyBytes {
+                                   waited: old.waitSeconds, folder: old.folder), old.peak >= Self.heavyBytes {
                     log("Learned: \(old.name) needs about \(formatBytes(old.peak))")
                 }
             }

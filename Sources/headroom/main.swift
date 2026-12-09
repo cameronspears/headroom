@@ -262,7 +262,6 @@ case "report":
     // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
     // Only the fields the report uses, decoded in one pass: the decisions log holds tens of thousands of lines.
     struct Decision: Decodable { let v: Int?; let kind: String?; let waited_s: Int? }
-    struct Heavy: Decodable { let cmd: String?; let code: String?; let ran: Double? }
     let all = Measure.read("episodes.jsonl")
     let decisions = Measure.decode(Decision.self, Measure.dir.appendingPathComponent("decisions.jsonl").path).filter { $0.v == 2 }
     let before = all.filter { $0["v"] == nil }, after = all.filter { $0["v"] as? Int == 2 }
@@ -279,16 +278,6 @@ case "report":
         let d = days(e), mb = e.compactMap { $0["mb"] as? Int }.reduce(0, +)
         print(String(format: "%@ %d swap episodes over %.1f days: %.0f a day, %.1f GB written to disk a day.",
                      name, e.count, d, Double(e.count) / d, Double(mb) / 1024 / d))
-    }
-    // Work done twice: the same command on the exact same code. A stored result would have made the repeat free.
-    let keyed = Measure.decode(Heavy.self, Governor.stateDir.appendingPathComponent("history.jsonl").path).filter { $0.cmd != nil && $0.code != nil }
-    if !keyed.isEmpty {
-        var seen = Set<String>(), repeats = 0, secs = 0.0
-        for r in keyed {
-            if !seen.insert(r.cmd! + " " + r.code!).inserted { repeats += 1; secs += r.ran ?? 0 }
-        }
-        print("Repeats: \(repeats) of \(keyed.count) heavy jobs ran a command already run on the exact same code,"
-              + " \(Runner.duration(secs)) of work a stored result could have skipped.")
     }
     guard !all.isEmpty else { print("No measurements yet. Headroom records each stretch of swapping and who was using memory."); exit(0) }
     if !before.isEmpty { line("Before crowd holding:", before) }

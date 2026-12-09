@@ -402,7 +402,7 @@ public final class Runner {
                 let k = job.samples > 0 ? Int((Double(job.concurrencySum) / Double(job.samples)).rounded())
                     : running.values.filter { $0.signature == job.signature }.count + 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall,
-                                command: commands[job.index], folder: FileManager.default.currentDirectoryPath)
+                                folder: FileManager.default.currentDirectoryPath)
                 if job.signature != "job" { profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall) }
                 say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak)), \(usage.ru_majflt) pages read back from disk")
             } else {
