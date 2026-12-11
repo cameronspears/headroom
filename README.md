@@ -15,7 +15,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
-  <img src="docs/hero-light.png" width="368" alt="Headroom's menu bar panel showing 2.6 GB free of 16 GB on a calibrated memory meter with a glacier blue threshold needle, one leftover node process holding 413 MB with a Stop leftovers button, and six blender jobs (1 running, 5 waiting).">
+  <img src="docs/hero-light.png" width="416" alt="Headroom's menu bar panel showing 2.6 GB free of 16 GB on a calibrated memory meter with a glacier blue threshold needle, one leftover node process holding 413 MB with a Stop leftovers button, and six blender jobs (1 running, 5 waiting).">
 </picture>
 
 </div>
@@ -219,8 +219,8 @@ bench/prove.sh          # full suite (~20 min)
 
 Headroom's menu bar panel and Settings window are styled as a **precision studio instrument** inspired by Braun tape decks and Teenage Engineering hardware:
 
-- **Typography:** Set in [**Spears Sans**](https://github.com/cameronspears/spears-sans) (Regular, Medium, SemiBold, Bold bundled in `Headroom.app`) with tabular numerals (`tnum`), slashed zeros (`0`), and flagged `1`s so live memory figures never jitter or blur.
-- **Palette & contrast:** Built on the **Spears System** (Glacier × Paul Tol): low-glare chalk mist (`#F1F3F2`) in Daylight and anti-halation basalt slate (`#13171A`) in Twilight, paired with a single **Glacier blue** accent (`#1B658A` light / `#7AC4E6` dark) and colorblind-safe status pairs (Pine teal, Larch amber, Alpenglow rose). Every text, status, and control pair in [Theme.swift](Sources/HeadroomBar/Theme.swift) passes WCAG 2.2 AA/AAA and APCA (`|Lc| ≥ 75` body, `≥ 60` muted/tags) in both themes, with machined top bevels, physical 2 px button lips, continuous squircle fillets, and no text smaller than 12 pt.
+- **Typography:** Set in [**Spears Sans**](https://github.com/cameronspears/spears-sans) (Regular, Medium, SemiBold, Bold bundled in `Headroom.app`) with tabular numerals (`tnum`), clean narrow oval zeros (`0`), and flagged `1`s so live memory figures never jitter or blur.
+- **Palette, geometry & motion:** Built on the **Spears System** (Glacier × Paul Tol): low-glare chalk mist (`#F1F3F2`) in Daylight and anti-halation basalt slate (`#13171A`) in Twilight, paired with a single **Glacier blue** accent (`#1B658A` light / `#7AC4E6` dark) and colorblind-safe status pairs (Pine teal, Larch amber, Alpenglow rose). Every text, status, and control pair in [Theme.swift](Sources/HeadroomBar/Theme.swift) passes WCAG 2.2 AA/AAA and APCA (`|Lc| ≥ 75` body, `≥ 60` muted/tags) in both themes. The custom menu bar panel in [MenuBarPanel.swift](Sources/HeadroomBar/MenuBarPanel.swift) uses a `14 px` superellipse squircle shell with machined top bevels, physical 2 px button lips, a top edge locked 4 px below the menu bar, and an asymmetric spring warp into the status item (honoring Reduce Motion).
 
 ---
 

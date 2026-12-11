@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct HeadroomApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model: Model
 
     init() {
@@ -38,21 +39,24 @@ struct HeadroomApp: App {
         let model = Model(live: !args.contains("--snapshot"))
         _model = State(initialValue: model)
         snapshotIfAsked(model)
+        AppDelegate.pendingModel = model
     }
 
     var body: some Scene {
-        MenuBarExtra {
-            Panel(model: model)
-                .onAppear { model.popoverOpen = true }
-                .onDisappear { model.popoverOpen = false }
-        } label: {
-            let l = model.menuLabel
-            Image(systemName: l.health.symbol).accessibilityHidden(true)
-            Text(l.free).accessibilityLabel("\(l.health.word), \(l.free) free")
-        }
-        .menuBarExtraStyle(.window)
-
         Settings { SettingsView(model: model) }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var pendingModel: Model?
+    private var menuBar: MenuBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !CommandLine.arguments.contains("--snapshot"), let model = Self.pendingModel else { return }
+        let controller = MenuBarController(model: model)
+        controller.start()
+        menuBar = controller
     }
 }
 
@@ -154,6 +158,7 @@ struct Hairline: View {
 
 struct Panel: View {
     let model: Model
+    var onOpenSettings: () -> Void = {}
     @State private var middleHeight: CGFloat = 0
 
     var body: some View {
@@ -190,43 +195,13 @@ struct Panel: View {
             .frame(height: min(middleHeight, maxMiddle))
             .scrollBounceBehavior(.basedOnSize)
             Hairline()
-            Footer()
+            Footer(onOpenSettings: onOpenSettings)
         }
         .padding(Theme.Space.s4)
-        .frame(width: 368)
+        .frame(width: MenuBarController.cardWidth)
         .background(Theme.surface)
-        .background(PinTop())
         .foregroundStyle(Theme.ink)
     }
-}
-
-/// SwiftUI's menu bar panel keeps its bottom edge still when its content changes height. So a panel that
-/// shrinks while open (a crowd finishes, a row folds) drifts down the screen, away from the menu bar, and
-/// one that grows slides up under it. This keeps the top edge where macOS put it when the panel opened.
-struct PinTop: NSViewRepresentable {
-    final class Pin: NSView {
-        private var top: CGFloat?
-        private var tokens: [Any] = []
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            tokens.forEach(NotificationCenter.default.removeObserver); tokens = []
-            guard let w = window else { return }
-            top = w.isVisible ? w.frame.maxY : nil
-            let center = NotificationCenter.default
-            tokens.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.top = w.frame.maxY }
-            })
-            tokens.append(center.addObserver(forName: NSWindow.didResizeNotification, object: w, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let top = self?.top else { return }
-                    let pinned = min(top, w.screen?.visibleFrame.maxY ?? top)
-                    if abs(w.frame.maxY - pinned) > 0.5 { w.setFrameTopLeftPoint(NSPoint(x: w.frame.minX, y: pinned)) }
-                }
-            })
-        }
-    }
-    func makeNSView(context: Context) -> Pin { Pin() }
-    func updateNSView(_ view: Pin, context: Context) {}
 }
 
 // MARK: - Calibrated Headroom Meter: the whole Mac's memory as a precision studio instrument.
@@ -619,11 +594,12 @@ struct TopUsers: View {
 
 /// Settings live in their own window: rarely changed, and they need room for full labels.
 struct Footer: View {
+    var onOpenSettings: () -> Void = {}
+
     var body: some View {
         HStack(spacing: Theme.Space.s2) {
-            SettingsLink { Text("Settings…") }
+            Button("Settings…") { onOpenSettings() }
                 .buttonStyle(QuietButton())
-                .simultaneousGesture(TapGesture().onEnded { NSApp.activate() })
             Spacer()
             Button("Quit Headroom") { confirmQuit() }.buttonStyle(QuietButton())
         }

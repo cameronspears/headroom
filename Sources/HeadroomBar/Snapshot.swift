@@ -122,21 +122,39 @@ private func loadDemo(into model: Model) {
 private func render(_ model: Model, to path: String) {
     // --hero draws only the top sections: no project or app names, safe for screenshots you publish.
     let view = CommandLine.arguments.contains("--hero")
-        ? AnyView(VStack(alignment: .leading, spacing: Theme.Space.s4) {
-            FaceplateHeader(model: model)
-            MemoryMap(model: model)
-            if !model.report.leftovers.isEmpty { LeftoversCard(model: model) }
-            Hairline()
-            AgentJobs(model: model)
-        }.padding(Theme.Space.s4).frame(width: 368).background(Theme.surface).foregroundStyle(Theme.ink))
+        ? AnyView(
+            VStack(alignment: .leading, spacing: Theme.Space.s4) {
+                FaceplateHeader(model: model)
+                MemoryMap(model: model)
+                if !model.report.leftovers.isEmpty { LeftoversCard(model: model) }
+                Hairline()
+                AgentJobs(model: model)
+            }
+            .padding(Theme.Space.s4)
+            .frame(width: MenuBarController.cardWidth)
+            .background(Theme.surface)
+            .foregroundStyle(Theme.ink)
+            .spearsPanelSurface()
+            .padding(.top, MenuBarController.topGap)
+            .padding(.horizontal, MenuBarController.shadowSide)
+            .padding(.bottom, MenuBarController.shadowBottom)
+        )
         : CommandLine.arguments.contains("--settings") ? AnyView(SettingsView(model: model))
-        : AnyView(Panel(model: model))
+        : AnyView(
+            Panel(model: model)
+                .spearsPanelSurface()
+                .padding(.top, MenuBarController.topGap)
+                .padding(.horizontal, MenuBarController.shadowSide)
+                .padding(.bottom, MenuBarController.shadowBottom)
+        )
     let host = NSHostingView(rootView: view)
     let args = CommandLine.arguments
     if let i = args.firstIndex(of: "--appearance"), i + 1 < args.count {
         host.appearance = NSAppearance(named: args[i + 1] == "dark" ? .darkAqua : .aqua)
     }
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+    window.isOpaque = false
+    window.backgroundColor = .clear
     window.contentView = host
     // Two passes: the panel measures its scrolling middle after the first layout, then settles to its real height.
     for _ in 0..<2 {

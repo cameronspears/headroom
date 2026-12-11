@@ -45,6 +45,10 @@ enum Theme {
     static let shadowNear = Color(light: 0x141B1F, lightAlpha: 0.03, dark: 0x000000, darkAlpha: 0.35)
     static let shadowMid = Color(light: 0x141B1F, lightAlpha: 0.04, dark: 0x000000, darkAlpha: 0.28)
     static let shadowFar = Color(light: 0x141B1F, lightAlpha: 0.05, dark: 0x000000, darkAlpha: 0.22)
+    // Floating popover elevation (--shadow-3): crisp separation over any wallpaper or app window.
+    static let panelShadowNear = Color(light: 0x141B1F, lightAlpha: 0.08, dark: 0x000000, darkAlpha: 0.55)
+    static let panelShadowMid = Color(light: 0x141B1F, lightAlpha: 0.11, dark: 0x000000, darkAlpha: 0.42)
+    static let panelShadowFar = Color(light: 0x141B1F, lightAlpha: 0.14, dark: 0x000000, darkAlpha: 0.32)
 
     /// The classic typographer's scale. Nothing smaller than 12.
     enum Size {
@@ -198,5 +202,37 @@ extension View {
             .shadow(color: Theme.shadowNear, radius: 1, x: 0, y: 0.7)
             .shadow(color: Theme.shadowMid, radius: 3, x: 0, y: 2.5)
             .shadow(color: Theme.shadowFar, radius: 8, x: 0, y: 6)
+    }
+
+    /// Floating menu bar panel shell: Spears System 14px `superellipse(2)` squircle (`--radius-lg`),
+    /// concentric 13px top inner highlight (`--bevel-top`), crisp 1px border, and `--shadow-3` elevation.
+    func spearsPanelSurface(radius: CGFloat = Theme.Radius.card) -> some View {
+        let shape = Theme.fillet(radius)
+        return self
+            .clipShape(shape)
+            .overlay(
+                Theme.fillet(Theme.Radius.nested(outer: radius, inset: 1))
+                    .strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Theme.bevelTop, location: 0),
+                                .init(color: Theme.bevelTop.opacity(0), location: 0.08),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+                    .padding(1)
+                    .allowsHitTesting(false)
+            )
+            .overlay(
+                shape
+                    .strokeBorder(Theme.border, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .shadow(color: Theme.panelShadowNear, radius: 2, x: 0, y: 1)
+            .shadow(color: Theme.panelShadowMid, radius: 7, x: 0, y: 5)
+            .shadow(color: Theme.panelShadowFar, radius: 16, x: 0, y: 12)
     }
 }
