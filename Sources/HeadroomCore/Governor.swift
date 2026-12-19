@@ -67,6 +67,18 @@ public final class Governor {
         /// Its command line and folder, kept while it lives: once it's gone they can't be read.
         var args: [String] = []
         var folder: String?
+        // Keep inline code out of profiles and logs. This key lasts only for this watcher.
+        var isInline: Bool {
+            guard let space = signature.firstIndex(of: " ") else { return false }
+            return Governor.inlineFlags.contains(String(signature[signature.index(after: space)...]))
+        }
+        var estimateKey: String {
+            guard args.count >= 3, let folder, isInline else { return signature }
+            var hash = Hasher()
+            hash.combine(folder)
+            hash.combine(args)
+            return signature + "\u{0}" + String(hash.finalize())
+        }
         public var id: Int32 { pid }
     }
 
@@ -141,7 +153,20 @@ public final class Governor {
     private let episodes = EpisodeRecorder()
     private var decisions: [Int32: (at: Date, mb: UInt64, mode: String, kind: String)] = [:]
     /// The biggest a copy in each crowd has been, kept after copies finish (that's when they're done growing).
-    private var crowdPeaks: [String: (peak: UInt64, seen: Date)] = [:]
+    struct CrowdPeaks {
+        var largest: UInt64?
+        var byKind: [String: UInt64] = [:]
+        var seen = Date.distantPast
+
+        mutating func include(_ job: Job, now: Date) {
+            seen = now
+            largest = max(largest ?? 0, job.treePeak)
+            guard job.hatched else { return }
+            let key = job.estimateKey
+            byKind[key] = max(byKind[key] ?? 0, job.treePeak)
+        }
+    }
+    private var crowdPeaks: [String: CrowdPeaks] = [:]
     /// The last 32 sizes of each kind of job seen finishing in the last hour, small ones included. Kept in memory
     /// only: small jobs aren't saved to disk, and without this every new crowd of 2 MB `git status` calls was guessed
     /// at 256 MB each.
@@ -332,9 +357,7 @@ public final class Governor {
             }
             // A finished copy has shown its crowd's true size, if it was a real copy: a script's one-off fork with the
             // same name (`$(seq 16)`) finished at 0 MB and let 12 waiting copies in at once.
-            if let c = old.crowd, old.inCrowd { crowdPeaks[c] = (max(crowdPeaks[c]?.peak ?? 0, old.treePeak), now) }
-            let recent = recentPeaks[old.signature].flatMap { now.timeIntervalSince($0.seen) < 3600 ? $0.peaks : nil } ?? []
-            if old.inCrowd { recentPeaks[old.signature] = (Array((recent + [old.treePeak]).suffix(32)), now) }
+            remember(old, now: now)
             // Learn from jobs big enough to matter, and only once they'd finished growing. One killed halfway
             // through filling memory would teach "this job is small", and the next crowd would overshoot.
             if old.peak >= Profiles.worthLearning, old.growthPerSec < Self.growing {
@@ -387,18 +410,40 @@ public final class Governor {
         return age > 0.5 && j.calmSince.map { t - $0 >= 1 } == true && (j.cpuNanos >= 50_000_000 || age > 10)
     }
 
-    /// What one more copy in this crowd will need. Best evidence first: copies of this very crowd
-    /// (running and settled, or finished). Then the larger of what this kind of job needed in the last hour
-    /// and what it has needed before, so a small recent run can't make a big program look small. Nil if nothing is known.
-    func cost(_ crowd: String, _ signature: String, hatched: Bool = true, now: Date) -> Int64? {
-        let live = jobs.values.filter { $0.crowd == crowd && $0.state == .running && settled($0, now: now) }.map(\.treePeak).max()
-        if let seen = [live, crowdPeaks[crowd]?.peak].compactMap({ $0 }).max() { return Int64(seen) * 6 / 5 }
+    func remember(_ job: Job, now: Date) {
+        let key = job.estimateKey
+        if let crowd = job.crowd, job.inCrowd {
+            crowdPeaks[crowd, default: CrowdPeaks()].include(job, now: now)
+        }
+        if job.isInline {
+            guard key != job.signature, job.hatched, job.state == .running, job.cpuNanos > 0, job.treePeak > 0 else { return }
+        } else if !job.inCrowd { return }
+        let recent = recentPeaks[key].flatMap { now.timeIntervalSince($0.seen) < 3600 ? $0.peaks : nil } ?? []
+        recentPeaks[key] = (Array((recent + [job.treePeak]).suffix(32)), now)
+    }
+
+    func cost(_ job: Job, peers: CrowdPeaks?, now: Date, canRefine: Bool) -> Int64? {
+        let key = job.estimateKey
+        let largest = peers?.largest
+        let matching = peers?.byKind[key]
         // A copy that still looks like its parent (just forked from a script, not yet its own program) can't use what's
         // known about that name: the script's own short forks (`$(seq 16)`) finish at 0 MB, and on that word 11 copies
         // of a 55 MB job were let in at once (610 MB against a 315 MB limit).
-        guard hatched else { return nil }
-        let recent = recentPeak(signature, now: now)
-        return [recent, profiles.peak(signature)].compactMap { $0 }.max().map { Int64($0) * 6 / 5 }
+        let history = job.hatched ? [recentPeak(key, now: now), profiles.peak(job.signature)].compactMap { $0 }.max() : nil
+        // Two finished runs of this exact command can outweigh an unrelated inline script.
+        // Still budget at least one unknown job, even for a one-line print.
+        if job.isInline {
+            if canRefine, job.hatched, let r = recentPeaks[key], now.timeIntervalSince(r.seen) < 3600, r.peaks.count >= 2 {
+                return max(Self.unknownCost, Int64(max(matching ?? 0, r.peaks.max() ?? 0)) * 6 / 5)
+            }
+            return [largest, history].compactMap { $0 }.max().map { Int64($0) * 6 / 5 }
+        }
+        // A server and its sibling workers share a queue. Only discount the server's
+        // size when both a settled worker and its own history support the estimate.
+        if canRefine, let matching, let history, let largest, matching < largest {
+            return Int64(min(largest, max(matching, history))) * 6 / 5
+        }
+        return (largest ?? history).map { Int64($0) * 6 / 5 }
     }
 
     /// How much macOS had squeezed out of other apps, sampled once a second over the last minute.
@@ -438,12 +483,18 @@ public final class Governor {
         var room: Int64
         if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
         else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) }
+        // Collect settled sizes once per round, even for a burst of distinct commands.
+        var peaks = crowdPeaks
+        for j in crowdJobs where j.state == .running && settled(j, now: now) {
+            peaks[j.crowd!, default: CrowdPeaks()].include(j, now: now)
+        }
+        let canRefine = status.pressure == .normal && now >= brakeUntil
         var costs: [String: Int64?] = [:]
         // Remembered per kind of job within a group, not per group. A group is whatever one parent started in a burst,
         // and the estimate depends on the kind: kept per group, one unknown `sleep` in the burst made 24 known-tiny
         // copies beside it count as unknown too, and they waited.
         func costOf(_ j: Job) -> Int64? {
-            let key = j.crowd! + "\u{0}" + j.signature + (j.hatched ? "" : "\u{0}")
+            let key = j.crowd! + "\u{0}" + j.estimateKey + (j.hatched ? "" : "\u{0}")
             if let c = costs[key] { return c }
             // A program with a tiny record of its own is counted at that size, whatever else is in its group: a 1 MB
             // `tail` started beside a 300 MB server was counted at 360 MB, and so was every small tool around it.
@@ -454,7 +505,7 @@ public final class Governor {
                 let size = Int64(max(recent, profiles.peak(j.signature) ?? 0)) * 6 / 5
                 if size < Self.tinyBytes { own = size }
             }
-            let c = own ?? cost(j.crowd!, j.signature, hatched: j.hatched, now: now)
+            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: canRefine)
             costs[key] = c
             return c
         }

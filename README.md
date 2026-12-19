@@ -58,7 +58,7 @@ Adds one `PreToolUse` entry to `~/.claude/settings.json` and keeps a backup as `
 ## What it does
 
 - **Calibrated memory map:** One live number in your menu bar for how much RAM is truly free, plus a graduated GB meter showing Apps, Agent jobs, Squeezed, Free, and the glacier blue hold line. Memory is grouped by project, app, and Claude chat name—not 40 raw `node` rows.
-- **Holds back crowds automatically:** Spots bursts of copies started together (48 `claude -p` workers, 8 Blenders, parallel test pools) and lets extra copies start only when memory fits. Single jobs and your own sessions are never paused.
+- **Queues new jobs when memory runs low.** If an agent starts several jobs at once, Headroom estimates how much memory each needs before letting it start.
 - **Runs batches at peak speed (`headroom run`):** Learns each job's peak memory, CPU cores, and fastest batch size—because running 2 or 3 renders at once often finishes faster than 8 fighting over the chip.
 - **Closes finished Claude chats:** Closes idle Claude desktop chats 30 minutes after they finish (and only when nothing they started is still running). Clicking a closed chat in Claude reopens it with its full history in ~1.5 s. Terminal chats are never closed.
 - **Cleans up leftovers:** Stops orphaned dev servers and test browsers whose terminal or session closed—with one click in the panel, via `headroom clean`, or automatically when memory gets tight.
@@ -149,8 +149,8 @@ headroom disk share --dry-run    # preview what can be shared; changes nothing
 
 Headroom is designed to be boringly safe to leave running all day:
 
-- **Never pauses a lone job**—however big. Freezing an already-running process frees no RAM; it only stalls whoever is waiting on it.
-- **Never holds your own sessions or tool calls.** Only extra copies in a crowd wait, and only at birth before they've done any work.
+- **Headroom never pauses running jobs.** Even a single large job can wait if it needs more memory than your Mac has free.
+- **Direct tool calls from your own session skip the queue.**
 - **Never leaves anything frozen.** Quitting, toggling watch-only mode, or a crash releases every waiting job immediately (and quitting warns you first if jobs are queued).
 - **Never closes an active chat.** Only Claude desktop chats quiet for 30+ minutes with zero running child processes.
 - **Never touches your apps or other users' processes.** No `sudo`, no kernel extensions, no network traffic.
@@ -197,7 +197,7 @@ bench/prove.sh          # full suite (~20 min)
 
 - **Agent detection:** Tracks processes under Claude Code, Codex, Gemini CLI, Cursor's agent, and opencode—including backgrounded jobs (`&`, `nohup`) via process group. Apps you open yourself are always their own group leader and never match.
 - **Truly free memory:** Counts free + purgeable + droppable file cache (speculative pages counted once, avoiding macOS's ~2 GB double-count). Plans into 80% of truly free memory, subtracts any newly compressed/swapped memory, and protects a reserve of 1 GB (or 1/16 of total RAM).
-- **Crowd rules:** First copy always runs. Further copies wait via `SIGSTOP` at birth if their expected tree footprint (+20% margin) won't fit, and wake oldest-first via `SIGCONT`. Tiny jobs (<32 MB) are never held. If a crowd stalls beside a long-lived server, it admits one copy per minute after 10 minutes (unless swapping) so nothing deadlocks.
+- **Memory estimates.** Headroom adds 20% to each measured peak. When memory pressure is normal, it can use a worker’s own history and the size of matching workers in the same group. This keeps a large server from making every small worker wait.
 - **What it learns:** Peak memory, CPU cores, duration, and throughput per batch size, stored locally in `~/Library/Application Support/Headroom/profiles.json` and `history.jsonl`.
 - **Overhead:** ~0.5 ms CPU per check (10 Hz); ~3 ms per Claude Code hook call.
 
@@ -208,7 +208,7 @@ bench/prove.sh          # full suite (~20 min)
 
 - **macOS only** (Apple silicon tested).
 - **Can't stop your own apps from swapping** if browsers and desktop apps alone fill RAM—`headroom report` shows how much came from apps vs agent work.
-- **One program = one profile:** Heavy and light runs of the same binary share an estimate weighted toward the peak, erring on the side of safety.
+- **The same command can need more memory with different inputs.** After two runs of the same inline command (such as `python -c`) in the same folder, Headroom can use its recent peak. It still budgets at least 256 MiB for that estimate. It forgets the match after an hour of inactivity or when you quit Headroom. [See the checks](scripts/test-admission.swift).
 - **Why not just buy more RAM?** More RAM helps until an agent spawns 16 jobs instead of 8. Headroom makes whatever RAM you have go further, for free.
 
 </details>
