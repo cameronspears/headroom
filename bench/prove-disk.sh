@@ -67,10 +67,15 @@ ok "a worktree with a different lockfile gets nothing" '[ ! -e "$W/two/node_modu
 ok "the temporary clone never appears in the worktree" '[ -z "$(find "$W" -maxdepth 2 -name ".headroom-clone-*")" ]'
 ok "a worktree where git doesn't ignore node_modules gets nothing" '[ ! -e "$W/three/node_modules" ]'
 hook() { echo '{"tool_input":{"command":"ls"}}' | HEADROOM_TEST_DISK_FREE_MB=$1 "$H" hook; }
-ok "agents are warned when the disk is nearly full" 'hook 2000 | grep -q "Disk is nearly full"'
-ok "the warning isn't repeated within 30 minutes" '! hook 2000 | grep -q "Disk is nearly full"'
-rm -f "$T/state/disk-warned"
-ok "no warning when there is room" '! hook 200000 | grep -q "Disk is nearly full"'
+limit=$(python3 -c 'import os; s = os.statvfs(os.path.expanduser("~")); print(max(10240, s.f_blocks * s.f_frsize // 20 >> 20))')
+low=$((3 * limit / 4))
+ok "one agent gets the first low disk warning" 'hook "$low" | grep -q "Disk is nearly full"'
+old "$T/state/disk-warned"
+ok "the same shortage stays quiet after 30 minutes" '! hook "$low" | grep -q "Disk is nearly full"'
+ok "crossing half the limit warns again" 'hook $((limit / 3)) | grep -q "Disk is nearly full"'
+ok "crossing a quarter of the limit warns again" 'hook $((limit / 6)) | grep -q "Disk is nearly full"'
+ok "a small recovery keeps the warning quiet" '! hook $((limit + 128)) | grep -q "Disk is nearly full" && ! hook "$low" | grep -q "Disk is nearly full"'
+ok "after recovery a fresh shortage warns again" '! hook $((limit + 2048)) | grep -q "Disk is nearly full" && hook "$low" | grep -q "Disk is nearly full"'
 ok "status reads back" '"$H" disk | grep -q "Sharing saves about"'
 [ $fails = 0 ] && echo "All disk checks passed." || echo "$fails disk checks failed."
 exit $fails

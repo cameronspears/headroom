@@ -14,7 +14,7 @@ public final class Runner {
     }
 
     struct Job {
-        let index: Int, signature: String, pid: pid_t, started: Date
+        let index: Int, signature: String, pid: pid_t, started: Date, reserved: UInt64
         var footprint: UInt64 = 0, peak: UInt64 = 0, growthPerSec: Double = 0
         var cpuNanos: UInt64 = 0, cpuCores: Double = 0
         /// Most cores seen at once. On a busy Mac the average is squeezed by others; the peak shows what it wants.
@@ -43,6 +43,9 @@ public final class Runner {
     private let statusFile: URL
     private var pending: [Int]
     private var running: [pid_t: Job] = [:]
+    // Only exact repeats of an inline command in this batch may reuse its size.
+    // Command text stays in memory. A new stdin stream always starts unknown.
+    private var inlinePeaks = [String: UInt64]()
     private var done = 0, failed = 0
     private var exploring: [String: (k: Int, finishedAt: Int)] = [:]
     private var explored: Set<String> = []
@@ -50,8 +53,9 @@ public final class Runner {
     /// How much macOS had squeezed out of apps, sampled once a second over the last minute.
     private var squeezeLog: [(at: Date, bytes: UInt64)] = []
     private var brakeUntil = Date.distantPast
-    /// Since when a big lone job has waited for room.
-    private var bigWaitSince: Date?
+    /// Why the next job in an idle batch is waiting, and since when.
+    private enum Wait { case spike(Date), memory(Date) }
+    private var waiting: Wait?
     private let started = Date()
     private let cores = ProcessInfo.processInfo.activeProcessorCount
     /// Why the batch was told to stop (a signal number), if it was.
@@ -160,6 +164,9 @@ public final class Runner {
         let n = commands.count
         let limitNote = timeout.map { " Each may run \(Runner.duration($0)) before it's stopped." }
             ?? (limit(sig) == nil ? " No time limit yet: add --timeout <seconds> if it could hang." : "")
+        if Governor.anonymousPython(sig) {
+            return "\(n) job\(n == 1 ? "" : "s") (\(sig)). Running one at a time because the script can change." + limitNote
+        }
         guard let peak = profiles.peak(sig) else {
             return "\(n) job\(n == 1 ? "" : "s") (\(sig)). First time: running 1 to learn how much memory it needs, then as many as fit." + limitNote
         }
@@ -185,6 +192,10 @@ public final class Runner {
         let now = Date()
         if let last = lastSwapouts, status.swapouts > last + 64 { brakeUntil = now.addingTimeInterval(3) }
         lastSwapouts = status.swapouts
+        if let fastest = running.values.max(by: { $0.growthPerSec < $1.growthPerSec }) {
+            MemorySpike.observe(fastest.growthPerSec, job: fastest.signature,
+                                room: Governor.plannable(status) - Int64(reserve), now: now)
+        }
         // A batch with nothing running still starts one (only one): swapping caused by other apps can go on for minutes,
         // and the brake, renewed on every look, stopped the batch for all of it. The watcher lets a lone copy go the same way.
         let braking = now <= brakeUntil
@@ -209,32 +220,46 @@ public final class Runner {
         var started = false
         // What was taken is published before the next batch may decide.
         defer { if started { writeStatus() }; if locked { flock(lock, LOCK_UN) }; if lock >= 0 { close(lock) } }
+        let other = Int64(Runner.reservedByOthers())
+        let free = Int64(status.availableBytes) - other
         var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
-            - Int64(Runner.reservedByOthers()) - Int64(expectedGrowth())
+            - other - Int64(expectedGrowth())
+        let spike = MemorySpike.active(at: Date())
         while let idx = pending.first {
             let sig = signatures[idx]
+            if spike && !Governor.isCheck(sig) {
+                if !running.isEmpty { break }
+                // Count from this job's first wait, even in a long-running batch.
+                if waiting == nil { waiting = .spike(now) }
+                if case let .spike(since) = waiting, now.timeIntervalSince(since) < MemorySpike.seconds { break }
+            }
             let same = running.values.filter { $0.signature == sig }
             if same.count >= target(sig, same: same) { break }
             if let cap = maxParallel, running.count >= cap { break }
             let need: Int64
-            if let p = profiles.peak(sig) { need = Int64(p) }
+            if Governor.anonymousPython(sig) {
+                let safe = !braking && !spike && status.pressure == .normal && free >= Governor.bigBytes
+                let peak = max(inlinePeaks[commands[idx]] ?? 0, safe ? 0 : profiles.peak(sig) ?? 0)
+                need = max(Governor.unknownCost, Int64(peak))
+            } else if let p = profiles.peak(sig) { need = Int64(p) }
             // Unknown kind: the first copy runs to the end before any other starts. Its size while running proves
             // nothing: a Blender bake loads at 200 MB, sits still, then grows to 5 GB once it renders.
             else if !same.isEmpty { break }
             else { need = 0 }
             // A lone job runs even without room, so the batch always moves. Not one known to need 1 GB or more than is
             // really free (another batch's Blender, apps): it waits, at most 10 minutes, so nothing waits forever.
-            let free = Governor.reallyFree(status)
-            let big = need >= Governor.bigBytes && need > free && now.timeIntervalSince(bigWaitSince ?? now) < 600
-            if (!running.isEmpty && need > room) || (running.isEmpty && big) {
-                if running.isEmpty, bigWaitSince == nil {
-                    bigWaitSince = now
+            if !running.isEmpty && need > room { break }
+            if running.isEmpty && need >= Governor.bigBytes && need > free {
+                if case let .memory(since) = waiting {
+                    if now.timeIntervalSince(since) < 600 { break }
+                } else {
+                    waiting = .memory(now)
                     say("Waiting for room: \(sig) needs about \(formatBytes(UInt64(need))), \(formatBytes(UInt64(max(0, free)))) is free.")
+                    break
                 }
-                break
             }
-            bigWaitSince = nil
-            guard launch(idx) else { pending.removeFirst(); failed += 1; continue }
+            waiting = nil
+            guard launch(idx, reserved: UInt64(need)) else { pending.removeFirst(); failed += 1; continue }
             pending.removeFirst()
             room -= need
             started = true
@@ -256,6 +281,7 @@ public final class Runner {
     /// The batch size to aim for: the fastest one measured, or a guess from cores per job.
     /// Once per batch it tries one neighbour it hasn't measured yet, if the batch is big enough to tell.
     func target(_ sig: String, same: [Job], explore: Bool = true) -> Int {
+        if Governor.anonymousPython(sig) { return 1 }
         if let e = exploring[sig] { return e.k }
         let speeds = profiles.speeds(sig)
         // A timing at 1 at a time says nothing about running side by side, so it alone doesn't make 1 the best.
@@ -285,7 +311,7 @@ public final class Runner {
         return best
     }
 
-    private func launch(_ idx: Int) -> Bool {
+    private func launch(_ idx: Int, reserved: UInt64) -> Bool {
         let log = logDir.appendingPathComponent("job-\(idx + 1).log").path
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -317,7 +343,7 @@ public final class Runner {
             say("[\(idx + 1)/\(commands.count)] could not start: \(commands[idx])")
             return false
         }
-        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date(), limit: limit(signatures[idx]))
+        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date(), reserved: reserved, limit: limit(signatures[idx]))
         // Wake the loop the moment it exits. If it already has, the next look reaps it anyway.
         var exit = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: NOTE_EXIT, data: 0, udata: nil)
         _ = kevent(kq, &exit, 1, nil, 0, nil)
@@ -340,7 +366,7 @@ public final class Runner {
     /// nothing is known: a first run can't be judged, and a render that really takes an hour mustn't be killed at 10 minutes.
     func limit(_ sig: String) -> Double? {
         // "job" is every command Headroom can't name, mixed together: its usual time says nothing about this one.
-        timeout ?? (sig == "job" ? nil : profiles.seconds(sig).map { max(120, $0 * 3) })
+        timeout ?? (sig == "job" || Governor.anonymousPython(sig) ? nil : profiles.seconds(sig).map { max(120, $0 * 3) })
     }
 
     /// Stops jobs that run far past their limit, with everything they started: SIGTERM, then SIGKILL 5 seconds later.
@@ -403,7 +429,13 @@ public final class Runner {
                     : running.values.filter { $0.signature == job.signature }.count + 1
                 profiles.record(job.signature, peak: job.peak, cores: wall > 0.5 ? max(cpu / wall, job.maxCores) : nil, seconds: wall,
                                 folder: FileManager.default.currentDirectoryPath)
-                if job.signature != "job" { profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall) }
+                if job.signature == "python -c" {
+                    let command = commands[job.index]
+                    inlinePeaks[command] = max(inlinePeaks[command] ?? 0, job.peak)
+                }
+                if job.signature != "job" && !Governor.anonymousPython(job.signature) {
+                    profiles.recordSpeed(job.signature, concurrency: max(1, k), seconds: wall)
+                }
                 say("[\(job.index + 1)/\(commands.count)] done in \(Runner.duration(wall)), peak \(formatBytes(job.peak)), \(usage.ru_majflt) pages read back from disk")
             } else {
                 failed += 1
@@ -434,11 +466,11 @@ public final class Runner {
                 stack += children[p] ?? []
             }
             let dt = now.timeIntervalSince(job.sampledAt)
-            if dt > 0 && job.samples > 0 {
+            if dt >= Governor.minRateGap {
                 job.growthPerSec = 0.5 * job.growthPerSec + 0.5 * (Double(footprint) - Double(job.footprint)) / dt
                 // The tree's CPU total drops when a process in it ends (a shell's `sleep`, say). Subtracting then
                 // wrapped around and taught "72 billion cores", which ran every later batch 1 at a time.
-                if cpu >= job.cpuNanos {
+                if job.samples > 0 && cpu >= job.cpuNanos {
                     job.cpuCores = Double(cpu - job.cpuNanos) / 1e9 / dt
                     job.maxCores = max(job.maxCores, job.cpuCores)
                 }
@@ -456,14 +488,14 @@ public final class Runner {
     /// Memory this batch's running jobs are still expected to take. Other batches subtract it.
     private func expectedGrowth() -> UInt64 {
         running.values.reduce(0) { sum, j in
-            let est = profiles.peak(j.signature) ?? (j.footprint + UInt64(max(0, j.growthPerSec) * 2))
-            return sum + (est > j.footprint ? est - j.footprint : 0)
+            let est = Governor.anonymousPython(j.signature) ? j.reserved : max(j.reserved, profiles.peak(j.signature) ?? 0)
+            return sum + max(est > j.footprint ? est - j.footprint : 0, UInt64(max(0, j.growthPerSec) * 2))
         }
     }
 
     func estimate(_ sig: String, remaining: Int, k: Int) -> Double? {
         let k = max(1, min(k, remaining))
-        guard sig != "job" else { return nil }   // unnamed commands share one record: its time says nothing about these
+        guard sig != "job", !Governor.anonymousPython(sig) else { return nil }
         guard let perJob = profiles.speeds(sig)[k]?.seconds ?? profiles.seconds(sig) else { return nil }
         return (Double(remaining) / Double(k)).rounded(.up) * perJob
     }
@@ -528,8 +560,10 @@ public final class Runner {
     /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
     /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
     public static func signature(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> String {
-        let steps = programs(command, peak: peak)
-        return steps.max { (peak($0) ?? 0) < (peak($1) ?? 0) }.flatMap { peak($0) != nil ? $0 : nil } ?? steps.first ?? "job"
+        let all = programs(command, peak: peak)
+        let steps = all.filter { !Governor.isCheck($0) && $0 != "headroom run" }
+        func size(_ name: String) -> UInt64 { Governor.anonymousPython(name) ? 0 : peak(name) ?? 0 }
+        return steps.max { size($0) < size($1) } ?? all.first ?? "job"
     }
 
     /// The kind of job each step of a command runs, in order: `cd x && nice blender -b a.blend | tee log` is
@@ -554,6 +588,11 @@ public final class Runner {
             // Runners that fetch and run a package: `npx vitest` is vitest. Named npx, every tool shared one
             // 5-second record, and a 3-minute build was stopped as hung at 2 minutes.
             let exe = (first as NSString).lastPathComponent
+            if exe == "headroom", words.dropFirst().first == "run", let dash = words.firstIndex(of: "--") {
+                let rest = words.dropFirst(dash - words.startIndex + 1)
+                if rest.count == 1, let script = rest.first { return signature(script, peak: peak) }
+                if let tool = rest.first { return Governor.signature(tool, Array(rest)) }
+            }
             // `pnpm run build` runs a script named build, not a program: it stays pnpm, like `npm run build`.
             let sub = words.dropFirst().first ?? ""
             if ["npx", "bunx", "uvx", "pipx"].contains(exe) || (["pnpm", "yarn", "bun", "uv"].contains(exe) && ["exec", "dlx", "x"].contains(sub))

@@ -1,6 +1,34 @@
 import Darwin
 import Foundation
 
+/// The watcher and separate batches see different processes. Share a short
+/// warning so a new batch won't start on top of another job's sudden growth.
+enum MemorySpike {
+    static let seconds: TimeInterval = 2
+    static let marker = FastPath.stateDir + "/spike-at"
+
+    static func active(at now: Date) -> Bool {
+        guard let last = FastPath.modified(marker) else { return false }
+        return (0..<seconds).contains(now.timeIntervalSince1970 - last)
+    }
+
+    static func observe(_ rate: Double, job: String, room: Int64, now: Date) {
+        guard rate >= Double(256 << 20) else { return }
+        let available = room - Int64(Runner.reservedByOthers())
+        guard rate * seconds >= Double(available) else { return }
+        let age = now.timeIntervalSince1970 - (FastPath.modified(marker) ?? 0)
+        if age >= 0 && age < 0.25 { return }
+        FastPath.touch(marker)
+        guard age < 0 || age >= seconds else { return }
+        // Keep arguments, paths and inline code out of the log.
+        let program = job.split(separator: " ").first.map(String.init) ?? "job"
+        let name = job == "git grep" ? job : (program as NSString).lastPathComponent
+        Measure.append("spikes.jsonl", ["at": now.timeIntervalSince1970,
+            "program": Governor.isJobName(name) ? name : "job",
+            "mib_per_s": Int(rate / 1_048_576), "room_mib": max(0, available) >> 20])
+    }
+}
+
 /// Admission control for work that AI agents start.
 ///
 /// What fills a 16 GB Mac is rarely one huge job. It's a crowd: an agent starts 48 copies of Claude,
@@ -9,8 +37,8 @@ import Foundation
 /// extra copy may start: only once the memory it will need is free. Copies that don't fit wait
 /// from birth, before they've taken anything, and start oldest first as room appears.
 ///
-/// It never touches a lone job, however big: freezing work that is already running frees nothing,
-/// and the log showed it was the wrong call 89 times in 101. Your own sessions and apps are never touched.
+/// It only holds new jobs. Freezing work that's running frees nothing.
+/// Your own sessions and apps are never touched.
 public final class Governor {
     public enum State: String, Codable { case running, paused }
 
@@ -415,6 +443,7 @@ public final class Governor {
         if let crowd = job.crowd, job.inCrowd {
             crowdPeaks[crowd, default: CrowdPeaks()].include(job, now: now)
         }
+        if job.signature == "python -" { return } // stdin has no identity to remember
         if job.isInline {
             guard key != job.signature, job.hatched, job.state == .running, job.cpuNanos > 0, job.treePeak > 0 else { return }
         } else if !job.inCrowd { return }
@@ -430,6 +459,19 @@ public final class Governor {
         // known about that name: the script's own short forks (`$(seq 16)`) finish at 0 MB, and on that word 11 copies
         // of a 55 MB job were let in at once (610 MB against a 315 MB limit).
         let history = job.hatched ? [recentPeak(key, now: now), profiles.peak(job.signature)].compactMap { $0 }.max() : nil
+        // A different inline program or stdin stream can be arbitrarily large or small.
+        // Under normal conditions start one as an unknown, still counting its peers.
+        if job.hatched, Self.anonymousPython(job.signature) {
+            var peak = largest ?? 0
+            if let r = recentPeaks[key], key != job.signature, now.timeIntervalSince(r.seen) < 3600 {
+                peak = max(peak, r.peaks.max() ?? 0)
+            }
+            if !canRefine { peak = max(peak, history ?? 0) }
+            return max(Self.unknownCost, Int64(peak) * 6 / 5)
+        }
+        if job.hatched, Self.isCheck(job.signature) {
+            return Int64(max(16 << 20, history ?? 0)) * 6 / 5
+        }
         // Two finished runs of this exact command can outweigh an unrelated inline script.
         // Still budget at least one unknown job, even for a one-line print.
         if job.isInline {
@@ -467,6 +509,12 @@ public final class Governor {
             if !pendingLog.isEmpty { Self.appendLog(pendingLog); pendingLog = [] }
         }
         let crowdJobs = jobs.values.filter { $0.crowd != nil }
+        // Include direct tool calls too. A single Git search can outgrow RAM
+        // before a second copy starts. Never stop the process that's growing.
+        if mode == .enforce, let fastest = jobs.values.max(by: { $0.growthPerSec < $1.growthPerSec }) {
+            MemorySpike.observe(fastest.growthPerSec, job: fastest.signature,
+                                room: Self.testBudget ?? (Self.plannable(status) - Int64(reserveBytes)), now: now)
+        }
         let swapping = Self.testBudget == nil && (lastSwapouts.map { status.swapouts > $0 + 64 } ?? false)
         lastSwapouts = status.swapouts
         if swapping { brakeUntil = now.addingTimeInterval(3) }
@@ -488,7 +536,11 @@ public final class Governor {
         for j in crowdJobs where j.state == .running && settled(j, now: now) {
             peaks[j.crowd!, default: CrowdPeaks()].include(j, now: now)
         }
-        let canRefine = status.pressure == .normal && now >= brakeUntil
+        let spike = MemorySpike.active(at: Date())
+        let canRefine = status.pressure == .normal && now >= brakeUntil && !spike
+        // Read at most once per round: it lists and decodes every batch's status file.
+        var freeNow: Int64?
+        func reallyFree() -> Int64 { if freeNow == nil { freeNow = Self.reallyFree(status) }; return freeNow! }
         var costs: [String: Int64?] = [:]
         // Remembered per kind of job within a group, not per group. A group is whatever one parent started in a burst,
         // and the estimate depends on the kind: kept per group, one unknown `sleep` in the burst made 24 known-tiny
@@ -505,7 +557,8 @@ public final class Governor {
                 let size = Int64(max(recent, profiles.peak(j.signature) ?? 0)) * 6 / 5
                 if size < Self.tinyBytes { own = size }
             }
-            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: canRefine)
+            let safe = canRefine && (!Self.anonymousPython(j.signature) || reallyFree() >= Self.bigBytes)
+            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: safe)
             costs[key] = c
             return c
         }
@@ -529,9 +582,6 @@ public final class Governor {
         // Newcomers and waiting copies, oldest first. A copy starts if it fits, or if its crowd has
         // nothing else running (so every crowd always moves and nothing waits forever).
         let braking = now < brakeUntil
-        // Read at most once per round: it lists and decodes every batch's status file.
-        var freeNow: Int64?
-        func reallyFree() -> Int64 { if freeNow == nil { freeNow = Self.reallyFree(status) }; return freeNow! }
         for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
             // A copy caught the instant it forked is still a copy of its parent: holding it then freezes it before it
             // becomes its program, so it can never show what it is. Under load most of a 24-copy swarm was caught that
@@ -561,7 +611,8 @@ public final class Governor {
             // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
             // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
             let tooBig = n >= Self.bigBytes && n > reallyFree() && waited < 600
-            if fits || ((alone || stuck) && !tooBig) {
+            let spikeWait = spike && n >= Self.tinyBytes && waited < MemorySpike.seconds
+            if !spikeWait && !tooBig && (fits || alone || stuck) {
                 if j.state == .paused {
                     resume(j.pid, why: fits ? (n <= room ? "room for it now" : "it's too small to be worth holding") : n >= Self.bigBytes || (!alone && room <= 0) ? "it waited 10 minutes, so it goes"
                         : alone ? "nothing else in its group is running" : "its group let nothing in for a minute, so one goes")
@@ -575,7 +626,7 @@ public final class Governor {
                 jobs[j.pid]?.seen = true
                 if lastProgress[j.crowd!] == nil { lastProgress[j.crowd!] = now }
                 let copies = members[j.crowd!]!.count
-                hold(j.pid, why: copies > 1 ? "waiting for room: \(copies) copies of \(j.name) started at once"
+                hold(j.pid, why: spikeWait ? "memory use is rising quickly" : copies > 1 ? "waiting for room: \(copies) copies of \(j.name) started at once"
                     : "waiting for room: it needs about \(formatBytes(UInt64(n))) and \(formatBytes(UInt64(max(0, reallyFree())))) is free")
             }
         }
@@ -842,13 +893,37 @@ public final class Governor {
     }
 
     /// True for a bare interpreter or shell name, which says nothing about the work it's doing.
-    public static func isGenericName(_ signature: String) -> Bool { interpreters.contains(signature.lowercased()) }
+    public static func isGenericName(_ signature: String) -> Bool {
+        interpreters.contains(signature.lowercased()) || anonymousPython(signature) || signature == "headroom"
+    }
     static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "bun", "deno", "java", "perl", "sh", "bash", "zsh"]
+
+    static func anonymousPython(_ signature: String) -> Bool {
+        signature == "python -" || signature == "python -c"
+    }
+
+    static func isCheck(_ signature: String) -> Bool {
+        switch signature {
+        case "headroom check", "headroom status", "headroom hook", "headroom leftovers": return true
+        default: return false
+        }
+    }
 
     /// "What kind of job is this", stable across runs: the program, plus the script for interpreters, plus the
     /// subcommand for git (a 2 MB `git status` and a 1.2 GB `git repack` aren't the same kind of job).
     public static func signature(_ path: String, _ args: [String]) -> String {
         let exe = (path as NSString).lastPathComponent
+        if exe == "headroom" {
+            let verb = args.dropFirst().first { !$0.hasPrefix("-") } ?? "status"
+            switch verb {
+            case "check", "status", "hook", "leftovers", "run", "report", "history", "chats", "learned":
+                return "headroom " + verb
+            case "disk":
+                let action = args.dropFirst(2).first ?? "status"
+                return ["share", "keep", "adopt", "trim"].contains(action) ? "headroom disk " + action : "headroom disk"
+            default: return exe
+            }
+        }
         if exe == "git" {
             var rest = args.dropFirst()[...]
             while let a = rest.first, a.hasPrefix("-") { rest = rest.dropFirst(a == "-C" || a == "-c" ? 2 : 1) }
@@ -863,6 +938,7 @@ public final class Governor {
         // `python -c '…'`) is one kind of job, not a name: 30 lines of JavaScript had become a job's name.
         var rest = args.dropFirst()[...]
         while let a = rest.first, a.hasPrefix("-") || a.allSatisfy(\.isNumber) {
+            if interp == "python", a == "-" { return "python -" }
             // A shell's one-liner is named by what it runs, the way a batch names it: `sh -c 'cd x && make'` is
             // "sh -c make". Named by its text, every one-liner was a new, unknown kind of job.
             if a == "-c", ["sh", "bash", "zsh"].contains(interp), let script = rest.dropFirst().first {
@@ -873,7 +949,7 @@ public final class Governor {
             if a == "-m", rest.count > 1 { return interp + " " + rest.dropFirst().first! } // python -m pytest
             rest = rest.dropFirst(valueFlags.contains(a) ? 2 : 1)
         }
-        guard let script = rest.first else { return exe }
+        guard let script = rest.first else { return interp == "python" ? "python -" : exe }
         return interp + " " + (script as NSString).lastPathComponent
     }
     /// Flags whose value is code to run, not a script file.

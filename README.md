@@ -58,7 +58,7 @@ Adds one `PreToolUse` entry to `~/.claude/settings.json` and keeps a backup as `
 ## What it does
 
 - **Calibrated memory map:** One live number in your menu bar for how much RAM is truly free, plus a graduated GB meter showing Apps, Agent jobs, Squeezed, Free, and the glacier blue hold line. Memory is grouped by project, app, and Claude chat name—not 40 raw `node` rows.
-- **Queues new jobs when memory runs low.** If an agent starts several jobs at once, Headroom estimates how much memory each needs before letting it start.
+- **Starts jobs as memory becomes available.** If memory use spikes, Headroom delays new jobs and checks again. Work in progress keeps running.
 - **Runs batches at peak speed (`headroom run`):** Learns each job's peak memory, CPU cores, and fastest batch size—because running 2 or 3 renders at once often finishes faster than 8 fighting over the chip.
 - **Closes finished Claude chats:** Closes idle Claude desktop chats 30 minutes after they finish (and only when nothing they started is still running). Clicking a closed chat in Claude reopens it with its full history in ~1.5 s. Terminal chats are never closed.
 - **Cleans up leftovers:** Stops orphaned dev servers and test browsers whose terminal or session closed—with one click in the panel, via `headroom clean`, or automatically when memory gets tight.
@@ -118,7 +118,7 @@ Lives at `/Applications/Headroom.app/Contents/Resources/bin/headroom`.
 | `headroom chats [--close]` | List open Claude chats and memory held; `--close` closes finished ones |
 | `headroom disk` | Free disk space, APFS clone savings, and biggest repos (`share`, `adopt`, `trim`, `watch`, `install`) |
 | `headroom learned` | Peak memory, CPU cores, and speed per batch size for each learned job |
-| `headroom report` | Duplicate-work counts and swap-episode report |
+| `headroom report` | Duplicate work, memory spikes, and swap writes |
 | `headroom govern [--watch]` | Run the governor in a terminal (`--watch` logs without holding; `--scope <pid>` limits to one tree) |
 | `headroom hook install` | Install or remove (`uninstall`) the Claude Code `PreToolUse` hook |
 | `--json` | Machine-readable output for `status`, `leftovers`, `chats`, and `disk status` |
@@ -126,6 +126,8 @@ Lives at `/Applications/Headroom.app/Contents/Resources/bin/headroom`.
 ---
 
 ## Disk
+
+Headroom warns one agent when free disk space drops below 10 GB or 5% of the disk, whichever is larger. It warns again if free space drops below half or a quarter of that limit. Once space recovers to 1 GB above the limit, the next shortage gets a fresh warning.
 
 Every agent session creates its own git worktree—often cloning gigabytes of identical files and `node_modules`. On one Mac, 145 worktrees held **109 GB**, almost all of it identical to the main checkout.
 
@@ -159,6 +161,14 @@ Headroom is designed to be boringly safe to leave running all day:
 ---
 
 ## Proof & benchmarks
+
+To compare two release builds, run [the wait test](bench/prove-waits.py) with the older one first.
+
+```sh
+python3 bench/prove-waits.py /path/to/old/headroom .build/release/headroom
+```
+
+The test gives both builds the same 2 GB memory estimates. For 2 seconds, it tells Headroom that only 1.25 GB is free without filling RAM. It times a memory check and 2 short Python scripts. A fourth job, a named script with a 2 GB estimate, should still wait. The test runs each case 3 times and counts swap writes across the Mac for 3 seconds per run.
 
 `bench/prove.sh` verifies every core claim safely on your own Mac (in an isolated temp state folder, with a 1 GB swap watchdog).
 
@@ -197,7 +207,8 @@ bench/prove.sh          # full suite (~20 min)
 
 - **Agent detection:** Tracks processes under Claude Code, Codex, Gemini CLI, Cursor's agent, and opencode—including backgrounded jobs (`&`, `nohup`) via process group. Apps you open yourself are always their own group leader and never match.
 - **Truly free memory:** Counts free + purgeable + droppable file cache (speculative pages counted once, avoiding macOS's ~2 GB double-count). Plans into 80% of truly free memory, subtracts any newly compressed/swapped memory, and protects a reserve of 1 GB (or 1/16 of total RAM).
-- **Memory estimates.** Headroom adds 20% to each measured peak. When memory pressure is normal, it can use a worker’s own history and the size of matching workers in the same group. This keeps a large server from making every small worker wait.
+- **Worker estimates.** Headroom adds 20% to each measured peak. When memory pressure is normal, it can use a worker’s own history and the size of matching workers in the same group. This keeps a large server from making every small worker wait.
+- **When jobs wait.** Headroom allows for memory growth before starting more copies. The copy that’s waited longest gets the first chance to start. A job growing by at least 256 MB per second triggers a warning across batches if it could fill the remaining space within 2 seconds.
 - **What it learns:** Peak memory, CPU cores, duration, and throughput per batch size, stored locally in `~/Library/Application Support/Headroom/profiles.json` and `history.jsonl`.
 - **Overhead:** ~0.5 ms CPU per check (10 Hz); ~3 ms per Claude Code hook call.
 
@@ -208,7 +219,7 @@ bench/prove.sh          # full suite (~20 min)
 
 - **macOS only** (Apple silicon tested).
 - **Can't stop your own apps from swapping** if browsers and desktop apps alone fill RAM—`headroom report` shows how much came from apps vs agent work.
-- **The same command can need more memory with different inputs.** After two runs of the same inline command (such as `python -c`) in the same folder, Headroom can use its recent peak. It still budgets at least 256 MiB for that estimate. It forgets the match after an hour of inactivity or when you quit Headroom. [See the checks](scripts/test-admission.swift).
+- **Memory estimates.** Headroom treats `headroom check` and `headroom run` separately. It learns the size of each named Python script. When memory pressure is normal and at least 1 GB is free, Headroom budgets at least 256 MB for a new Python one-liner or a script read from standard input. Under pressure, it also checks past peaks. [See the memory checks](scripts/test-admission.swift).
 - **Why not just buy more RAM?** More RAM helps until an agent spawns 16 jobs instead of 8. Headroom makes whatever RAM you have go further, for free.
 
 </details>

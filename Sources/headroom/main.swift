@@ -279,7 +279,12 @@ case "report":
         print(String(format: "%@ %d swap episodes over %.1f days: %.0f a day, %.1f GB written to disk a day.",
                      name, e.count, d, Double(e.count) / d, Double(mb) / 1024 / d))
     }
-    guard !all.isEmpty else { print("No measurements yet. Headroom records each stretch of swapping and who was using memory."); exit(0) }
+    let spikes = Measure.read("spikes.jsonl")
+    if let last = spikes.last, let program = last["program"] as? String, let rate = last["mib_per_s"] as? Int,
+       let at = last["at"] as? Double {
+        print("Headroom recorded \(spikes.count) memory spike\(spikes.count == 1 ? "" : "s"). The latest was at \(Date(timeIntervalSince1970: at).formatted()) when \(program) grew by \(rate) MB/s.")
+    }
+    guard !all.isEmpty else { print("No swap episodes recorded yet."); exit(0) }
     if !before.isEmpty { line("Before crowd holding:", before) }
     guard !after.isEmpty else { print("After crowd holding: no swap episodes recorded yet."); exit(0) }
     line("After crowd holding: ", after)

@@ -78,7 +78,12 @@ public final class Profiles {
         return all
     }
 
-    public func peak(_ signature: String) -> UInt64? { entry(signature)?.peak }
+    public func peak(_ signature: String) -> UInt64? {
+        if signature == "python -" {
+            return [entry(signature)?.peak, entry("Python")?.peak, entry("python3")?.peak].compactMap { $0 }.max()
+        }
+        return entry(signature)?.peak
+    }
     public func cores(_ signature: String) -> Double? { entry(signature)?.cores }
     public func seconds(_ signature: String) -> Double? { entry(signature)?.seconds }
 
@@ -219,7 +224,9 @@ public final class Profiles {
         }
         return text.split(separator: "\n").compactMap { line in
             guard let tab = line.firstIndex(of: "\t"), let peak = UInt64(line[..<tab]) else { return nil }
-            return (String(line[line.index(after: tab)...]), peak)
+            let signature = String(line[line.index(after: tab)...])
+            guard !Governor.isGenericName(signature) else { return nil }
+            return (signature, peak)
         }
     }
 

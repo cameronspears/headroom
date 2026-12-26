@@ -678,14 +678,43 @@ public enum Disk {
 
     // MARK: - Words for people and agents
 
-    /// One line for the agent, only when the disk is nearly full, at most once every 30 minutes.
+    private enum Warning: UInt8 { case clear, low, veryLow, critical }
+
+    /// All hooks share one warning per low-space episode. Warn again at half
+    /// and a quarter of the limit. A 1 GB buffer stops repeats at the boundary.
     public static func hookNote() -> String? {
         let (free, total) = space()
-        guard total > 0, free < max(10 << 30, total / 20) else { return nil }
+        guard total > 0 else { return nil }
+        let limit = max(10 << 30, total / 20)
         let warned = FastPath.stateDir + "/disk-warned"
-        guard FastPath.now() - (FastPath.modified(warned) ?? 0) > 1800 else { return nil }
-        FastPath.touch(warned)
-        return "Disk is nearly full on this Mac: \(formatBytes(free)) free of \(formatBytes(total)). Avoid new installs, builds and big copies. Run `headroom disk share` to store identical files once, and tell the user that finished worktrees can be removed in the Claude app under Settings > System > Storage."
+        let level: Warning
+        switch free {
+        case ..<(limit / 4): level = .critical
+        case ..<(limit / 2): level = .veryLow
+        case ..<limit: level = .low
+        default:
+            var info = stat()
+            guard free >= limit + (1 << 30), stat(warned, &info) == 0, info.st_size > 0 else { return nil }
+            level = .clear
+        }
+        // Checking and then touching the file let concurrent hooks all speak.
+        if access(FastPath.stateDir, F_OK) != 0 { _ = Governor.stateDir }
+        let fd = open(warned, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if fd >= 0 {
+            defer { close(fd) }
+            guard Runner.lock(fd, within: 0.05) else { return nil }
+            var byte: UInt8 = 0
+            let previous = pread(fd, &byte, 1, 0) == 1 ? Warning(rawValue: byte) ?? .clear : .clear
+            if level == .clear {
+                if previous != .clear { _ = ftruncate(fd, 0) }
+                return nil
+            }
+            guard level.rawValue > previous.rawValue else { return nil }
+            byte = level.rawValue
+            _ = pwrite(fd, &byte, 1, 0)
+        }
+        guard level != .clear else { return nil }
+        return "Disk is nearly full on this Mac. \(formatBytes(free)) free of \(formatBytes(total)). Avoid new installs, builds and big copies. Run `headroom disk share` to store identical files once."
     }
 
     public static func summaryLine() -> String {
