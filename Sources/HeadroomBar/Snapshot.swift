@@ -9,7 +9,8 @@ func snapshotIfAsked(_ model: Model) {
     let args = CommandLine.arguments
     guard let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count else { return }
     if args.contains("--enforce") { model.enforcing = true }
-    if args.contains("--demo") {
+    // A publishable screenshot always uses sample data, even if --demo was omitted.
+    if args.contains("--demo") || args.contains("--hero") {
         loadDemo(into: model)
         render(model, to: args[i + 1])
         return
@@ -120,35 +121,16 @@ private func loadDemo(into model: Model) {
 
 @MainActor
 private func render(_ model: Model, to path: String) {
-    // --hero draws only the top sections: no project or app names, safe for screenshots you publish.
-    let view = CommandLine.arguments.contains("--hero")
-        ? AnyView(
-            VStack(alignment: .leading, spacing: Theme.Space.s4) {
-                FaceplateHeader(model: model)
-                MemoryMap(model: model)
-                if !model.report.leftovers.isEmpty { LeftoversCard(model: model) }
-                Hairline()
-                AgentJobs(model: model)
-            }
-            .padding(Theme.Space.s4)
-            .frame(width: MenuBarController.cardWidth)
-            .background(Theme.surface)
-            .foregroundStyle(Theme.ink)
-            .spearsPanelSurface()
-            .padding(.top, MenuBarController.topGap)
-            .padding(.horizontal, MenuBarController.shadowSide)
-            .padding(.bottom, MenuBarController.shadowBottom)
-        )
-        : CommandLine.arguments.contains("--settings") ? AnyView(SettingsView(model: model))
+    let args = CommandLine.arguments
+    let view = args.contains("--settings") ? AnyView(SettingsView(model: model))
         : AnyView(
-            Panel(model: model)
+            Panel(model: model, showsDetails: args.contains("--details"))
                 .spearsPanelSurface()
                 .padding(.top, MenuBarController.topGap)
                 .padding(.horizontal, MenuBarController.shadowSide)
                 .padding(.bottom, MenuBarController.shadowBottom)
         )
     let host = NSHostingView(rootView: view)
-    let args = CommandLine.arguments
     if let i = args.firstIndex(of: "--appearance"), i + 1 < args.count {
         host.appearance = NSAppearance(named: args[i + 1] == "dark" ? .darkAqua : .aqua)
     }

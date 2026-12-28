@@ -15,7 +15,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
-  <img src="docs/hero-light.png" width="416" alt="Headroom's menu bar panel showing 2.6 GB free of 16 GB on a calibrated memory meter with a glacier blue threshold needle, one leftover node process holding 413 MB with a Stop leftovers button, and six blender jobs (1 running, 5 waiting).">
+  <img src="docs/hero-light.png" width="416" alt="Headroom shows 2.6 GB free of 16 GB. One Blender job is running and five are waiting. An idle node process uses 413 MB.">
 </picture>
 
 </div>
@@ -57,7 +57,11 @@ Adds one `PreToolUse` entry to `~/.claude/settings.json` and keeps a backup as `
 
 ## What it does
 
-- **Calibrated memory map:** One live number in your menu bar for how much RAM is truly free, plus a graduated GB meter showing Apps, Agent jobs, Squeezed, Free, and the glacier blue hold line. Memory is grouped by project, app, and Claude chat name—not 40 raw `node` rows.
+Headroom lists the shared Codex service once and groups plugin helpers by name. It leaves Codex chats and connected helpers running. Automatic cleanup checks that the app that started a Creative Production helper has quit, its input and output pipes are closed and empty, and it has no child processes. Headroom waits for 10 quiet minutes and checks again before closing the helper.
+
+If macOS hides memory pressure or swap use from an agent, Headroom reads the menu bar app’s most recent figures. After 5 seconds without an update, the figures expire. If pressure is unknown, `headroom check` tells the agent to wait.
+
+- **Free memory.** The menu bar shows how much memory is free. Click the number to see which jobs, chats, apps, and projects use the most.
 - **Starts jobs as memory becomes available.** If memory use spikes, Headroom delays new jobs and checks again. Work in progress keeps running.
 - **Runs batches at peak speed (`headroom run`):** Learns each job's peak memory, CPU cores, and fastest batch size—because running 2 or 3 renders at once often finishes faster than 8 fighting over the chip.
 - **Closes finished Claude chats:** Closes idle Claude desktop chats 30 minutes after they finish (and only when nothing they started is still running). Clicking a closed chat in Claude reopens it with its full history in ~1.5 s. Terminal chats are never closed.
@@ -99,7 +103,7 @@ headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/..
 | `--label NAME` | Name the batch in the menu bar panel and logs |
 | `-- cmd ...` | Run a single command once memory fits |
 
-Headroom reserves at least 256 MiB for a new kind of job. Across batches, it measures one unfamiliar job at a time. Jobs with known sizes can still run together. To see the measurements, run `headroom learned`.
+Headroom reserves 16 MiB for a new short check like `git status` and at least 256 MiB for other new jobs. Across batches, it measures one unfamiliar job at a time. Jobs with known sizes can still run together. To see the measurements, run `headroom learned`.
 
 Jobs run without a terminal, so prompts fail fast. Headroom keeps each job’s log for 14 days.
 
@@ -120,7 +124,7 @@ Lives at `/Applications/Headroom.app/Contents/Resources/bin/headroom`.
 | `headroom chats [--close]` | List open Claude chats and memory held; `--close` closes finished ones |
 | `headroom disk` | Free disk space, APFS clone savings, and biggest repos (`share`, `adopt`, `trim`, `watch`, `install`) |
 | `headroom learned` | Peak memory, CPU cores, and speed per batch size for each learned job |
-| `headroom report` | Duplicate work, memory spikes, and swap writes |
+| `headroom report` | Memory held by Codex helpers Headroom closed in the last 24 hours, memory spikes, and swap writes |
 | `headroom govern [--watch]` | Run the governor in a terminal (`--watch` logs without holding; `--scope <pid>` limits to one tree) |
 | `headroom hook install` | Install or remove (`uninstall`) the Claude Code `PreToolUse` hook |
 | `--json` | Machine-readable output for `status`, `leftovers`, `chats`, and `disk status` |
@@ -153,12 +157,12 @@ headroom disk share --dry-run    # preview what can be shared; changes nothing
 
 Headroom is designed to be boringly safe to leave running all day:
 
-- **Headroom never pauses running jobs.** Even a single large job can wait if it needs more memory than your Mac has free.
-- **Direct tool calls from your own session skip the queue.**
+- **Queue heavy jobs.** Even the only job in a batch can wait up to 10 minutes for memory if it usually needs at least 150 MB. In parallel batches, short checks can start while a heavy job waits. Use `-j 1` to keep the original order.
+- **Keep active work running.** Headroom leaves agents and their direct tool calls alone. To limit how many agents start together, launch them with `headroom run`. Jobs have no time limit unless you set `--timeout`.
 - **Never leaves anything frozen.** Quitting, toggling watch-only mode, or a crash releases every waiting job immediately (and quitting warns you first if jobs are queued).
 - **Never closes an active chat.** Only Claude desktop chats quiet for 30+ minutes with zero running child processes.
 - **Never touches your apps or other users' processes.** No `sudo`, no kernel extensions, no network traffic.
-- **Watch-only mode & transparent logs.** Turn off **Hold back crowds** in Settings to log what Headroom *would* do without holding anything. Every decision is written to `~/Library/Logs/Headroom.log` (capped at 8 MB).
+- **Watch only.** Turn off **Queue extra jobs** in Settings. The menu bar app lets jobs start and logs which ones would have waited in `~/Library/Logs/Headroom.log` (up to 8 MB).
 
 ---
 
@@ -168,9 +172,12 @@ To compare two release builds, run [the wait test](bench/prove-waits.py) with th
 
 ```sh
 python3 bench/prove-waits.py /path/to/old/headroom .build/release/headroom
+python3 bench/prove-waits.py --overlap /path/to/old/headroom .build/release/headroom
 ```
 
-The test gives both builds the same 2 GB memory estimates. For 2 seconds, it tells Headroom that only 1.25 GB is free without filling RAM. It times a memory check and 2 short Python scripts. A fourth job, a named script with a 2 GB estimate, should still wait. The test runs each case 3 times and counts swap writes across the Mac for 3 seconds per run.
+The first test gives both builds the same 2 GB memory estimates. For 2 seconds, it tells Headroom that only 1.25 GB is free without filling RAM. It times a memory check and 2 short Python scripts. A fourth job, a named script with a 2 GB estimate, should still wait. The test runs each case 3 times and counts swap writes across the Mac for 3 seconds per run.
+
+`--overlap` measures how much memory two 160 MB tasks use together and how long a small file check waits. Both tasks allocate real memory. The test simulates a memory reservation for 1.25 seconds and reports the median peak memory use and check time across 3 runs per build.
 
 `bench/prove.sh` verifies every core claim safely on your own Mac (in an isolated temp state folder, with a 1 GB swap watchdog).
 
@@ -184,7 +191,7 @@ The test gives both builds the same 2 GB memory estimates. For 2 seconds, it tel
 | 3. Stays within budget | Peaked at 2.8 GB under a 3.4 GB budget |
 | 4. Two batches don't double-book | 8 of 8 jobs finished within the shared budget |
 | 5. Finds fastest batch size | Picked 6 at a time (best of 1, 2, 3, 4, 6 measured 3x shuffled) |
-| 6a. 24-agent swarm waits its turn | 1,200 MB demand under 250 MB limit: all 48 runs finished, peaked at 297 MB (allowed 315), held at birth (<=9 MB), 0 frozen mid-task |
+| 6a. Active agents keep running | 4 test agents and 4 direct tool calls finished without a pause under a simulated 1 MB limit |
 | 6b. Shell crowds judged by children | 16 `sh -c` copies finished; children peaked at 164 MB (allowed 315) |
 | 6c. Tiny crowds barely notice | 24 tiny copies: 0.7 s with Headroom vs 0.9 s without |
 | 6d. Lone jobs untouched | 50 MB job against a 1 MB limit: never paused |
@@ -221,19 +228,18 @@ bench/prove.sh          # full suite (~20 min)
 
 - **macOS only** (Apple silicon tested).
 - **Can't stop your own apps from swapping** if browsers and desktop apps alone fill RAM—`headroom report` shows how much came from apps vs agent work.
-- **Memory estimates.** Headroom treats `headroom check` and `headroom run` separately. It learns the size of each named Python script. When memory pressure is normal and at least 1 GB is free, Headroom budgets at least 256 MB for a new Python one-liner or a script read from standard input. Under pressure, it also checks past peaks. [See the memory checks](scripts/test-admission.swift).
+- **Memory estimates.** Headroom tracks how much memory each named Python script uses. It budgets at least 256 MB for a new Python one-liner or a script read from standard input. A large script won’t set the estimate for an unrelated one-liner.
 - **Why not just buy more RAM?** More RAM helps until an agent spawns 16 jobs instead of 8. Headroom makes whatever RAM you have go further, for free.
 
 </details>
 
 ---
 
-## Design & typography
+## The menu bar panel
 
-Headroom's menu bar panel and Settings window are styled as a **precision studio instrument** inspired by Braun tape decks and Teenage Engineering hardware:
+Click the number in the menu bar, then the memory bar to see what’s using memory and how much disk space your Mac is using as extra memory. The bar fills as memory frees up. When **Queue extra jobs** is on, the marker shows when new jobs may start to wait. They can wait sooner if macOS has to compress more data.
 
-- **Typography:** Set in [**Spears Sans**](https://github.com/cameronspears/spears-sans) (Regular, Medium, SemiBold, Bold bundled in `Headroom.app`) with tabular numerals (`tnum`), clean narrow oval zeros (`0`), and flagged `1`s so live memory figures never jitter or blur.
-- **Palette, geometry & motion:** Built on the **Spears System** (Glacier × Paul Tol): low-glare chalk mist (`#F1F3F2`) in Daylight and anti-halation basalt slate (`#13171A`) in Twilight, paired with a single **Glacier blue** accent (`#1B658A` light / `#7AC4E6` dark) and colorblind-safe status pairs (Pine teal, Larch amber, Alpenglow rose). Every text, status, and control pair in [Theme.swift](Sources/HeadroomBar/Theme.swift) passes WCAG 2.2 AA/AAA and APCA (`|Lc| ≥ 75` body, `≥ 60` muted/tags) in both themes. The custom menu bar panel in [MenuBarPanel.swift](Sources/HeadroomBar/MenuBarPanel.swift) uses a `14 px` superellipse squircle shell with machined top bevels, physical 2 px button lips, a top edge locked 4 px below the menu bar, and an asymmetric spring warp into the status item (honoring Reduce Motion).
+The menu bar, panel, and Settings use [Spears Sans](https://github.com/cameronspears/spears-sans). Each digit takes up the same space, so numbers stay aligned as they change. The panel follows your Mac’s appearance and Reduce Motion settings.
 
 ---
 

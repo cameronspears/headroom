@@ -62,312 +62,253 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct MenuLabel: Equatable { let health: Health; let free: String }
 
-/// The one-line answer to "is my Mac OK?". Each state has its own word, icon shape and colour.
+/// The one-line answer to "is my Mac OK?". Each state has its own word, icon shape and color.
 enum Health {
-    case roomy, tight, out
+    case roomy, tight, out, critical
 
     init(status: MemoryStatus, reserve: UInt64, swapping: Bool) {
-        if status.pressure == .critical || swapping { self = .out }
-        else if status.pressure == .warning || status.availableBytes < reserve { self = .tight }
+        if swapping { self = .out }
+        else if status.pressure == .critical { self = .critical }
+        else if status.pressure != .normal || status.availableBytes < reserve { self = .tight }
         else { self = .roomy }
     }
 
-    var word: String { switch self { case .roomy: "Plenty of room"; case .tight: "Getting tight"; case .out: "Swapping to disk" } }
+    var word: String {
+        switch self {
+        case .roomy: "Memory OK"
+        case .tight: "Low memory"
+        case .out: "Swapping to disk"
+        case .critical: "Memory critical"
+        }
+    }
     var symbol: String {
         switch self {
         case .roomy: "checkmark.circle.fill"
         case .tight: "exclamationmark.triangle.fill"
-        case .out: "xmark.octagon.fill"
+        case .out, .critical: "xmark.octagon.fill"
         }
     }
-    var color: Color { switch self { case .roomy: Theme.success; case .tight: Theme.warning; case .out: Theme.danger } }
-    var tint: Color { switch self { case .roomy: Theme.successTint; case .tight: Theme.warningTint; case .out: Theme.dangerTint } }
+    var color: Color { switch self { case .roomy: Theme.success; case .tight: Theme.warning; case .out, .critical: Theme.danger } }
 }
 
-/// Miniature meter glyph: a horizontal trough with a Glacier blue threshold tick — Headroom's own mark.
-struct HeadroomMark: View {
-    var body: some View {
-        ZStack(alignment: .leading) {
-            Theme.fillet(2)
-                .fill(Theme.surfaceSunken)
-                .overlay(Theme.fillet(2).strokeBorder(Theme.borderStrong, lineWidth: 1))
-                .frame(width: 16, height: 8)
-            Theme.fillet(1)
-                .fill(Theme.ink)
-                .frame(width: 8, height: 4)
-                .offset(x: 2)
-            Rectangle()
-                .fill(Theme.accent)
-                .frame(width: 2, height: 12)
-                .offset(x: 11)
-        }
-        .frame(width: 16, height: 12)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Top instrument nameplate: brand mark on the left, live status annunciator pill on the right.
-struct FaceplateHeader: View {
-    let model: Model
-
-    var body: some View {
-        HStack(spacing: Theme.Space.s2) {
-            HStack(spacing: Theme.Space.s2) {
-                HeadroomMark()
-                Text("HEADROOM")
-                    .font(.ui(Theme.Size.caption, .semibold))
-                    .tracking(1.0)
-                    .foregroundStyle(Theme.inkMuted)
-                if !model.isGoverning {
-                    Text("STANDBY")
-                        .font(.ui(Theme.Size.caption, .medium))
-                        .tracking(0.6)
-                        .foregroundStyle(Theme.inkMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Theme.surfaceSunken, in: Theme.fillet(Theme.Radius.sm))
-                } else if !model.enforcing {
-                    Text("WATCH")
-                        .font(.ui(Theme.Size.caption, .medium))
-                        .tracking(0.6)
-                        .foregroundStyle(Theme.inkMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Theme.surfaceSunken, in: Theme.fillet(Theme.Radius.sm))
-                }
-            }
-            Spacer(minLength: Theme.Space.s2)
-            Label(model.health.word, systemImage: model.health.symbol)
-                .font(.ui(Theme.Size.caption, .semibold))
-                .foregroundStyle(model.health.color)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, Theme.Space.s2)
-                .padding(.vertical, 3)
-                .background(model.health.tint, in: Theme.fillet(Theme.Radius.sm))
-                .overlay(Theme.fillet(Theme.Radius.sm).strokeBorder(model.health.color.opacity(0.28), lineWidth: 1))
-        }
-    }
-}
-
-struct Hairline: View {
-    var body: some View {
-        Rectangle().fill(Theme.border).frame(height: 1)
-    }
-}
-
+/// Keep memory and the controls visible while a long list of jobs scrolls.
 struct Panel: View {
     let model: Model
     var onOpenSettings: () -> Void = {}
+    @State var showsDetails = false
     @State private var middleHeight: CGFloat = 0
+    @State private var headerHeight: CGFloat = 150
 
     var body: some View {
         let r = model.report
         let topGroups = Array(r.groups.filter { $0.kind != .other }.prefix(5))
         let sessions = Array(r.sessions.prefix(5))
-        // The middle scrolls once it would push Settings and Quit below the bottom of the screen.
-        let maxMiddle = max(200, (NSScreen.main?.visibleFrame.height ?? 800) - 340)
-        VStack(alignment: .leading, spacing: Theme.Space.s4) {
-            FaceplateHeader(model: model)
-            MemoryMap(model: model)
+        let chrome = headerHeight + 1 + Footer.height + MenuBarController.topGap + MenuBarController.shadowBottom
+        let maxMiddle = (NSScreen.main?.visibleFrame.height ?? 800) - chrome - Theme.Space.s2
+        VStack(spacing: 0) {
+            VStack(spacing: Theme.Space.s4) {
+                FaceplateHeader(model: model)
+                MemoryMap(model: model, showsDetails: $showsDetails)
+                if showsDetails { MemoryDetails(model: model) }
+            }
+            .padding(.top, Theme.Space.inset)
+            .padding(.bottom, Theme.Space.s4)
+            .padding(.horizontal, Theme.Space.inset)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+
+            Hairline().padding(.horizontal, Theme.Space.inset)
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.s4) {
-                    if !r.leftovers.isEmpty { LeftoversCard(model: model) }
-                    if !model.batches.isEmpty {
-                        Hairline()
-                        Batches(batches: model.batches)
-                    }
-                    Hairline()
+                    if !model.batches.isEmpty { Batches(batches: model.batches) }
                     AgentJobs(model: model)
+                    if !r.leftovers.isEmpty { LeftoversCard(model: model) }
                     if !sessions.isEmpty || model.closedChats > 0 {
-                        Hairline()
                         Chats(model: model, sessions: sessions)
                     }
                     if !topGroups.isEmpty {
-                        Hairline()
                         TopUsers(model: model, groups: topGroups)
                     }
                 }
-                .padding(.top, 2)
-                .padding(.bottom, 6)
+                .padding(.horizontal, Theme.Space.inset)
+                .padding(.vertical, Theme.Space.s4)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { middleHeight = $0 }
             }
-            .frame(height: min(middleHeight, maxMiddle))
+            .frame(height: min(middleHeight, max(100, maxMiddle)))
             .scrollBounceBehavior(.basedOnSize)
-            Hairline()
             Footer(onOpenSettings: onOpenSettings)
         }
-        .padding(Theme.Space.s4)
         .frame(width: MenuBarController.cardWidth)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
     }
 }
 
-// MARK: - Calibrated Headroom Meter: the whole Mac's memory as a precision studio instrument.
+struct Hairline: View {
+    var body: some View {
+        Rectangle().fill(Theme.border).frame(height: 1).accessibilityHidden(true)
+    }
+}
 
-private struct NeedleCap: Shape {
-    func path(in rect: CGRect) -> Path {
-        Path { p in
-            p.move(to: CGPoint(x: rect.minX, y: rect.minY))
-            p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-            p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
-            p.closeSubpath()
+struct FaceplateHeader: View {
+    let model: Model
+
+    var body: some View {
+        let health = model.health
+        let title = Text("Headroom")
+            .font(.ui(Theme.Size.body, .semibold))
+            .tracking(-0.32)
+            .accessibilityAddTraits(.isHeader)
+        HStack(spacing: 0) {
+            if model.isGoverning && model.enforcing {
+                title
+            } else {
+                let mode = Text(model.isGoverning ? "Watch only" : "Standby")
+                    .font(.ui(Theme.Size.caption))
+                    .foregroundStyle(Theme.inkMuted)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.s2) { title; mode }
+                    VStack(alignment: .leading, spacing: 2) { title; mode }
+                }
+            }
+            Spacer(minLength: Theme.Space.s2)
+            HStack(spacing: 5) {
+                Image(systemName: health.symbol)
+                    .foregroundStyle(health.color)
+                    .accessibilityHidden(true)
+                Text(health.word)
+                    .foregroundStyle(health == .roomy ? Theme.inkMuted : health.color)
+            }
+            .font(.ui(Theme.Size.caption, .medium))
+            .fixedSize()
         }
     }
+}
+
+// MARK: - Memory
+
+private extension Model {
+    // Governor.plannable budgets 80% of free memory before subtracting the reserve.
+    var queueThreshold: UInt64? { isGoverning && enforcing ? reserveBytes * 5 / 4 : nil }
 }
 
 struct MemoryMap: View {
     let model: Model
+    @Binding var showsDetails: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
 
     var body: some View {
         let s = model.report.status
-        let agent = min(model.agentBytes, s.totalBytes)
-        let squeezed = min(s.compressedBytes, s.totalBytes - agent)
-        let free = min(s.availableBytes, s.totalBytes - agent - squeezed)
-        let apps = s.totalBytes - agent - squeezed - free
-        let totalGB = Int((Double(s.totalBytes) / Double(1 << 30)).rounded())
-        // On standby nothing is watched, so agent jobs are unknown, not zero.
-        let parts: [(String, String, Color)] = [
-            ("Apps", formatBytes(apps), Theme.inkMuted), ("Agent jobs", !model.isGoverning ? "—" : formatBytes(agent), Theme.ink),
-            ("Squeezed", formatBytes(squeezed), Theme.borderStrong), ("Free", formatBytes(free), Theme.surfaceSunken),
-        ]
-        let sizes = [apps, agent, squeezed, free]
-        let holdFraction = 1 - CGFloat(holdLine) / CGFloat(max(s.totalBytes, 1))
-
-        VStack(alignment: .leading, spacing: Theme.Space.s2) {
-            VStack(alignment: .leading, spacing: Theme.Space.s3) {
-                // Hero readout: big Spears Sans figure grounded against total RAM.
-                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
-                    Text(formatBytes(s.availableBytes))
-                        .font(.ui(Theme.Size.hero, .bold))
-                        .tracking(-0.8)
-                    Text("free of \(totalGB) GB")
-                        .font(.ui(Theme.Size.small))
-                        .foregroundStyle(Theme.inkMuted)
+        let total = max(s.totalBytes, 1)
+        let free = formatBytes(s.availableBytes)
+        let capacity = "free of \(Int((Double(s.totalBytes) / Double(1 << 30)).rounded())) GB"
+        Button { showsDetails.toggle() } label: {
+            VStack(spacing: Theme.Space.s2) {
+                HStack(spacing: Theme.Space.s2) {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
+                        Text(free)
+                            .font(.ui(Theme.Size.hero, .medium))
+                            .tracking(-1.1)
+                        Text(capacity)
+                            .font(.ui(Theme.Size.small))
+                            .foregroundStyle(Theme.inkMuted)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
                     Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .rotationEffect(.degrees(showsDetails ? 180 : 0))
+                        .animation(Theme.motionEnter(reduceMotion), value: showsDetails)
+                        .frame(width: 28, height: 28)
+                        .background(hovering ? Theme.border : Theme.surfaceSunken, in: Circle())
                 }
-                .accessibilityElement(children: .combine)
-
-                // Recessed calibrated meter trough with protected reserve zone and Glacier blue threshold needle.
-                VStack(spacing: Theme.Space.s1) {
-                    GeometryReader { geo in
-                        let w = geo.size.width
-                        let holdX = max(4, min(w - 4, w * holdFraction))
-                        ZStack(alignment: .leading) {
-                            // Sunken trough + tinted headroom reserve zone on the right of the hold line.
-                            ZStack(alignment: .leading) {
-                                Rectangle().fill(Theme.surfaceSunken)
-                                Rectangle()
-                                    .fill(Theme.accentTint)
-                                    .frame(width: max(0, w - holdX))
-                                    .offset(x: holdX)
-                                HStack(spacing: 2) {
-                                    ForEach(0..<3, id: \.self) { i in
-                                        let segW = w * CGFloat(sizes[i]) / CGFloat(max(s.totalBytes, 1))
-                                        if segW > 0.5 {
-                                            Rectangle().fill(parts[i].2).frame(width: max(1, segW - 2))
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(height: 14)
-                            .clipShape(Theme.fillet(Theme.Radius.sm))
-                            .overlay(Theme.fillet(Theme.Radius.sm).strokeBorder(Theme.borderStrong, lineWidth: 1))
-                            .offset(y: 4)
-
-                            // Calibrated Glacier blue hold-line needle with triangular index cap.
-                            VStack(spacing: 0) {
-                                NeedleCap()
-                                    .fill(Theme.accent)
-                                    .frame(width: 8, height: 5)
-                                Rectangle()
-                                    .fill(Theme.accent)
-                                    .frame(width: 2, height: 18)
-                            }
-                            .offset(x: holdX - 4, y: 0)
-                        }
-                    }
-                    .frame(height: 24)
-                    .accessibilityHidden(true)
-
-                    // Graduated GB scale ticks positioned at exact 0%, 25%, 50%, 75%, 100% of the meter width.
-                    let ticks = scaleTicks(totalGB: totalGB)
-                    GeometryReader { geo in
-                        let w = geo.size.width
-                        ZStack(alignment: .topLeading) {
-                            ForEach(Array(ticks.enumerated()), id: \.offset) { idx, label in
-                                let frac = CGFloat(idx) / CGFloat(max(ticks.count - 1, 1))
-                                let x = frac * w
-                                Rectangle()
-                                    .fill(idx == 0 || idx == ticks.count - 1 ? Theme.borderStrong : Theme.border)
-                                    .frame(width: 1, height: 4)
-                                    .offset(x: idx == ticks.count - 1 ? w - 1 : x)
-                                Text(label)
-                                    .font(.ui(Theme.Size.caption))
-                                    .foregroundStyle(Theme.inkMuted)
-                                    .fixedSize()
-                                    .position(
-                                        x: idx == 0 ? 5 : idx == ticks.count - 1 ? w - 17 : x,
-                                        y: 13
-                                    )
-                            }
-                        }
-                    }
-                    .frame(height: 20)
-                    .accessibilityHidden(true)
-                }
-
-                Hairline()
-
-                Grid(alignment: .leading, horizontalSpacing: Theme.Space.s4, verticalSpacing: Theme.Space.s2) {
-                    GridRow { legend(parts[0]); legend(parts[1]) }
-                    GridRow { legend(parts[2]); legend(parts[3]) }
-                }
+                MemoryMeter(free: CGFloat(min(s.availableBytes, total)) / CGFloat(total),
+                            threshold: showsDetails ? model.queueThreshold.map { CGFloat($0) / CGFloat(total) } : nil)
             }
-            .padding(Theme.Space.s3)
-            .spearsCard()
-
-            Text(footnote(s)).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
+            .contentShape(Rectangle())
         }
-    }
-
-    private func scaleTicks(totalGB: Int) -> [String] {
-        guard totalGB >= 4 else { return ["0", "\(totalGB) GB"] }
-        let q = totalGB / 4
-        return ["0", "\(q)", "\(q * 2)", "\(q * 3)", "\(totalGB) GB"]
-    }
-
-    private func legend(_ p: (String, String, Color)) -> some View {
-        HStack(spacing: Theme.Space.s2) {
-            Theme.fillet(2).fill(p.2).frame(width: 10, height: 10)
-                .overlay(Theme.fillet(2).stroke(Theme.borderStrong, lineWidth: p.0 == "Free" ? 1 : 0))
-            Text(p.0).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
-            Text(p.1).font(.ui(Theme.Size.small, .medium))
-                .accessibilityLabel(p.1 == "—" ? "not watched" : p.1)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    /// The governor lets a crowd's copies use 80% of free memory, less the reserve (Governor.plannable). So holding
-    /// starts when free memory would fall to the reserve divided by 0.8, and sooner while macOS squeezes other apps.
-    private var holdLine: UInt64 { model.reserveBytes * 5 / 4 }
-
-    private func footnote(_ s: MemoryStatus) -> String {
-        let disk = s.swapUsedBytes > 0 ? " \(formatBytes(s.swapUsedBytes)) is on disk." : ""
-        return "Crowds of agent jobs wait before free memory drops past the marker at \(formatBytes(holdLine)), and sooner if macOS starts squeezing apps.\(disk)"
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(showsDetails ? "Hide memory details" : "Show memory details")
+        .accessibilityLabel("Memory, \(free) \(capacity)")
+        .accessibilityValue(showsDetails ? "Expanded" : "Collapsed")
+        .onKeyPress(.return) { showsDetails.toggle(); return .handled }
+        .onKeyPress(.rightArrow) { showsDetails = true; return .handled }
+        .onKeyPress(.leftArrow) { showsDetails = false; return .handled }
     }
 }
 
-// MARK: - Sections
+/// Marks the same free-memory threshold as the expanded explanation.
+private struct MemoryMeter: View {
+    let free: CGFloat
+    let threshold: CGFloat?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.track).frame(height: 7)
+                Capsule().fill(Theme.ink).frame(width: width * free, height: 7)
+                if let threshold, (0...1).contains(threshold) {
+                    Capsule().fill(Theme.ink)
+                        .frame(width: 2, height: 15)
+                        .background(Capsule().fill(Theme.surface).padding(-1))
+                        .offset(x: width * threshold - 1)
+                }
+            }
+            .frame(height: 15)
+        }
+        .frame(height: 15)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct MemoryDetails: View {
+    let model: Model
+
+    var body: some View {
+        let s = model.report.status
+        let used = s.totalBytes - min(s.availableBytes, s.totalBytes)
+        let compressed = min(s.compressedBytes, used)
+        let jobs = min(model.agentBytes, used - compressed)
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            detail(model.isGoverning ? "Apps and system" : "Apps, jobs, and system", used - compressed - jobs)
+            if model.isGoverning { detail("Agent jobs", jobs) }
+            detail("Compressed memory", compressed)
+            detail("Swap on disk", s.swapUsedBytes)
+            if model.isGoverning {
+                Text(model.queueThreshold.map {
+                    "Extra jobs may wait at about \(formatBytes($0)) free, or sooner if macOS has to compress more data."
+                } ?? "Headroom logs which jobs would wait and lets them all run.")
+                    .font(.ui(Theme.Size.caption))
+                    .foregroundStyle(Theme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Theme.Space.s1)
+            }
+        }
+    }
+
+    private func detail(_ title: String, _ bytes: UInt64?) -> some View {
+        HStack {
+            Text(title).foregroundStyle(Theme.inkMuted)
+            Spacer()
+            Text(bytes.map(formatBytes) ?? "Unknown")
+        }
+        .font(.ui(Theme.Size.small))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Activity
 
 struct SectionTitle: View {
     let title: String
     var detail: String? = nil
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.ui(Theme.Size.small, .semibold))
+            Text(title).sectionHeading()
             Spacer()
             if let detail { Text(detail).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted) }
         }
@@ -380,34 +321,49 @@ struct LeftoversCard: View {
 
     var body: some View {
         let list = model.report.leftovers
+        let single = list.count == 1 ? list.first : nil
+        let stopping = model.isStopping(list.map(\.root.proc))
         let total = list.reduce(0) { $0 + $1.bytes }
-        VStack(alignment: .leading, spacing: Theme.Space.s3) {
-            HStack(alignment: .top, spacing: Theme.Space.s2) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warning).accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: Theme.Space.s2) {
+            HStack(spacing: Theme.Space.s2) {
                 VStack(alignment: .leading, spacing: Theme.Space.s1) {
-                    Text("\(list.count) leftover\(list.count == 1 ? "" : "s") holding \(formatBytes(total))")
-                        .font(.ui(Theme.Size.body, .semibold))
-                    Text("Still running, but nothing is using \(list.count == 1 ? "it" : "them").")
-                        .font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
-                }
-            }
-            ForEach(list.prefix(3)) { l in
-                VStack(alignment: .leading, spacing: 0) {
-                    Row(title: l.root.label, detail: l.project, value: formatBytes(l.bytes))
-                    Text(l.reason).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                    HStack(spacing: Theme.Space.s2) {
+                        Text(single?.root.label ?? "\(list.count) leftovers")
+                            .lineLimit(1)
+                            .help(single?.root.label ?? "Leftovers")
+                            .sectionHeading()
+                        Text(formatBytes(total))
+                            .font(.ui(Theme.Size.small))
+                            .foregroundStyle(Theme.inkMuted)
+                            .fixedSize()
+                    }
+                    if let single {
+                        Text([single.project, single.reason].compactMap { $0 }.joined(separator: " · "))
+                            .font(.ui(Theme.Size.caption))
+                            .foregroundStyle(Theme.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .accessibilityElement(children: .combine)
-            }
-            HStack {
-                Spacer()
-                let stopping = model.isStopping(list.map(\.root.proc))
-                Button(stopping ? "Stopping…" : "Stop leftovers") { model.stop(list) }
+                Spacer(minLength: 0)
+                Button(stopping ? "Stopping…" : single == nil ? "Stop all" : "Stop job") { model.stop(list) }
                     .buttonStyle(PrimaryButton())
+                    .fixedSize()
                     .disabled(stopping)
+                    .accessibilityLabel(stopping ? "Stopping" : single.map { "Stop \($0.root.label)" } ?? "Stop all \(list.count) leftovers")
+            }
+            if single == nil {
+                ForEach(list) { l in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Row(title: l.root.label, detail: l.project, value: formatBytes(l.bytes))
+                        Text(l.reason).font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
-        .padding(Theme.Space.s3)
-        .spearsCard(fill: Theme.warningTint, border: Theme.warning.opacity(0.35))
+        .padding(Theme.Space.s4)
+        .background(Theme.surfaceSunken, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -419,7 +375,7 @@ struct Batches: View {
         VStack(alignment: .leading, spacing: Theme.Space.s2) {
             SectionTitle(title: "Batches")
             ForEach(batches, id: \.pid) { b in
-                let label = Text(b.label).font(.ui(Theme.Size.small, .semibold)).lineLimit(1)
+                let label = Text(b.label).sectionHeading().lineLimit(1).help(b.label)
                 let progress = Text("\(b.done) of \(b.total) done · \(b.running) running").font(.ui(Theme.Size.caption))
                     .foregroundStyle(Theme.inkMuted).fixedSize()
                 let eta = b.eta.map { Text("about \(Runner.duration($0)) left").font(.ui(Theme.Size.caption)).fixedSize() }
@@ -456,39 +412,43 @@ struct AgentJobs: View {
         let waiting = kinds.reduce(0) { $0 + $1.waiting }
         let waitWord = model.enforcing ? "waiting" : "would wait"
 
-        VStack(alignment: .leading, spacing: Theme.Space.s2) {
-            SectionTitle(title: "Agent jobs", detail: waiting > 0 ? "\(waiting) \(waitWord)" : nil)
+        VStack(alignment: .leading, spacing: Theme.Space.s3) {
             if !model.isGoverning {
-                Text("Another Headroom is already running, so this one is standing by.")
+                SectionTitle(title: "Agent jobs")
+                Text("Another copy of Headroom is managing jobs.")
                     .font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
             } else if kinds.isEmpty {
-                Text("Nothing heavy right now. Renders, builds and tests that Claude starts show up here.")
-                    .font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                SectionTitle(title: "Agent jobs", detail: "No heavy jobs running")
             } else {
+                SectionTitle(title: "Agent jobs", detail: kinds.count > 1 && waiting > 0 ? "\(waiting) \(waitWord)" : nil)
                 ForEach(kinds.prefix(4)) { k in
                     let running = k.count - k.waiting
-                    HStack(spacing: Theme.Space.s2) {
-                        Image(systemName: k.waiting > 0 ? "pause.circle" : "play.circle.fill")
-                            .foregroundStyle(k.waiting > 0 ? Theme.warning : Theme.success)
+                    HStack(spacing: Theme.Space.s3) {
+                        Image(systemName: k.waiting > 0 ? "hourglass" : "square.stack.3d.up")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(Theme.ink)
+                            .frame(width: 34, height: 34)
+                            .background(Theme.surfaceSunken, in: Circle())
                             .accessibilityHidden(true)
-                        Text(k.name).font(.ui(Theme.Size.small)).lineLimit(1)
-                        if k.count > 1 {
-                            Text("×\(k.count)").font(.ui(Theme.Size.small, .semibold)).accessibilityLabel("\(k.count) copies")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(k.name).font(.ui(Theme.Size.small, .medium)).lineLimit(1).help(k.name)
+                            Text(k.waiting == 0 ? "\(running) running" : running == 0 ? "\(k.waiting) \(waitWord)" : "\(running) running · \(k.waiting) \(waitWord)")
+                                .font(.ui(Theme.Size.caption))
+                                .foregroundStyle(Theme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Text(k.waiting == 0 ? "running" : running == 0 ? waitWord : "\(running) running, \(k.waiting) \(waitWord)")
-                            .font(.ui(Theme.Size.caption))
-                            .foregroundStyle(k.waiting > 0 ? Theme.warning : Theme.inkMuted)
-                            .lineLimit(1)
-                        Spacer(minLength: Theme.Space.s2)
+                        Spacer(minLength: 0)
                         Text(formatBytes(k.bytes)).font(.ui(Theme.Size.small)).fixedSize()
                     }
-                    .frame(minHeight: 24)
                     .accessibilityElement(children: .combine)
                 }
                 if kinds.count > 4 {
-                    Text("and \(kinds.count - 4) more kind\(kinds.count == 5 ? "" : "s")").font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
+                    Text("And \(kinds.count - 4) more job type\(kinds.count == 5 ? "" : "s")")
+                        .font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                 }
+            }
+            if model.report.codexBytes > 0 {
+                Row(title: "Codex", detail: "service", value: formatBytes(model.report.codexBytes))
             }
         }
     }
@@ -509,7 +469,7 @@ struct Chats: View {
                     Row(title: s.name, detail: s.finishedSince != nil ? "finished" : s.processes > 1 ? "\(s.processes) processes" : nil, value: formatBytes(s.bytes))
                 }
                 if model.closedChats > 0 {
-                    Text("Closed \(model.closedChats) finished chat\(model.closedChats == 1 ? "" : "s"), freed \(formatBytes(model.closedBytes)). Each reopens when you click it.")
+                    Text("Closed \(model.closedChats) finished chat\(model.closedChats == 1 ? "" : "s") and freed \(formatBytes(model.closedBytes)). Click a chat to reopen it.")
                         .font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -528,7 +488,7 @@ struct TopUsers: View {
     var body: some View {
         if !groups.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.s1) {
-                SectionTitle(title: "Using the most")
+                SectionTitle(title: "Memory by app and project")
                 ForEach(groups) { g in
                     if g.kind == .project { project(g) } else { app(g) }
                 }
@@ -546,18 +506,21 @@ struct TopUsers: View {
             } label: {
                 HStack(spacing: Theme.Space.s2) {
                     Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
-                        .rotationEffect(.degrees(isOpen ? 90 : 0)).foregroundStyle(Theme.inkMuted).frame(width: 16)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0)).foregroundStyle(Theme.inkMuted).frame(width: 20)
                     Row(title: g.title, detail: "project", value: formatBytes(g.bytes))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityValue(isOpen ? "Expanded" : "Collapsed")
             .accessibilityHint(isOpen ? "Hide what's running" : "Show what's running")
+            .onKeyPress(.rightArrow) { open.insert(g.id); return .handled }
+            .onKeyPress(.leftArrow) { open.remove(g.id); return .handled }
             if isOpen {
                 ForEach(g.members.filter { $0.proc.footprint > 5 << 20 }.prefix(5)) { m in
                     HStack(spacing: Theme.Space.s2) {
                         Row(title: m.label, detail: m.session, value: formatBytes(m.proc.footprint), small: true)
-                        if m.label != "Claude Code session" && m.label != "Shell" {
+                        if m.label != "Claude Code session" && m.label != "Antigravity session" && m.label != "Shell" {
                             // Its whole tree, as leftovers are: stopping only the top left its workers running.
                             let stopping = model.isStopping([m.proc])
                             Button(stopping ? "Stopping…" : "Stop") { model.stopProcs(model.report.tree(of: m.proc)) }
@@ -575,11 +538,11 @@ struct TopUsers: View {
     private func app(_ g: HeadroomCore.Group) -> some View {
         HStack(spacing: Theme.Space.s2) {
             Group {
-                if let icon = icon(g) { Image(nsImage: icon).resizable() } else { Color.clear }
+                if let icon = icon(g) { Image(nsImage: icon).resizable() } else { Image(systemName: "app").foregroundStyle(Theme.inkMuted) }
             }
-            .frame(width: 16, height: 16)
+            .frame(width: 20, height: 20)
             .accessibilityHidden(true) // the name beside it says the same
-            Row(title: g.title, detail: nil, value: formatBytes(g.bytes))
+            Row(title: g.title, detail: g.helperCount, value: formatBytes(g.bytes))
         }
     }
 
@@ -594,15 +557,22 @@ struct TopUsers: View {
 
 /// Settings live in their own window: rarely changed, and they need room for full labels.
 struct Footer: View {
+    static let height: CGFloat = 52
     var onOpenSettings: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: Theme.Space.s2) {
-            Button("Settings…") { onOpenSettings() }
-                .buttonStyle(QuietButton())
+        HStack {
+            Button { onOpenSettings() } label: {
+                Label("Settings", systemImage: "gearshape")
+            }
+            .buttonStyle(QuietButton())
             Spacer()
-            Button("Quit Headroom") { confirmQuit() }.buttonStyle(QuietButton())
+            Button("Quit Headroom") { confirmQuit() }
+                .buttonStyle(QuietButton())
         }
+        .padding(.horizontal, Theme.Space.s3)
+        .frame(height: Self.height)
+        .overlay(alignment: .top) { Hairline().padding(.horizontal, Theme.Space.inset) }
     }
 }
 
@@ -611,48 +581,48 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s4) {
-            HStack(spacing: Theme.Space.s2) {
-                HeadroomMark()
-                Text("HEADROOM · SETTINGS")
-                    .font(.ui(Theme.Size.caption, .semibold))
-                    .tracking(1.0)
-                    .foregroundStyle(Theme.inkMuted)
-            }
-            Hairline()
-            setting("Hold back crowds",
-                    "When an agent starts many copies of something at once, extra copies wait until there's memory for them, instead of pushing your Mac into swap. Your own sessions and single jobs are never held. Off means Headroom only watches and writes what it would do to ~/Library/Logs/Headroom.log.",
+            Text("Settings")
+                .font(.ui(22, .semibold))
+                .tracking(-0.55)
+                .accessibilityAddTraits(.isHeader)
+            setting("Queue extra jobs",
+                    "When an agent starts several copies of a job, run only as many as fit in memory. Turn this off to let them all run and log which ones would wait.",
                     Binding(get: { model.enforcing }, set: { model.enforcing = $0 }))
             Hairline()
-            setting("Close finished chats",
-                    "Close a Claude chat 30 minutes after it finishes, if nothing it started is still running. It reopens with its full history when you click it, after a second or two. While closed, it can't be reached from your phone.",
+            setting("Close finished Claude chats",
+                    "Chats close 30 minutes after they finish if their jobs have ended. You can reopen them with full history on your Mac. Closed chats aren’t available on your phone.",
                     Binding(get: { model.closeChats }, set: { model.closeChats = $0 }))
             Hairline()
             setting("Stop leftovers automatically",
-                    "When memory gets tight, stop dev processes that have sat idle for 10 minutes after whatever started them closed.",
+                    "When memory runs low, stop jobs that have stayed idle for 10 minutes since their app closed.",
                     Binding(get: { model.autopilot }, set: { model.autopilot = $0 }))
             Hairline()
             setting("Keep Headroom running",
-                    "Start at login, and restart within seconds if Headroom ever crashes, so a waiting job is never left paused. Turning this off quits Headroom now.",
+                    "Start at login and restart after a crash. Turning this off quits Headroom now.",
                     Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
             if let error = model.loginError {
                 Label(error, systemImage: "xmark.octagon.fill")
                     .font(.ui(Theme.Size.small)).foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .onAppear { AccessibilityNotification.Announcement(error).post() }
             }
         }
         .padding(Theme.Space.s5)
-        .frame(width: 440)
+        .frame(width: 460)
         .background(Theme.surface)
         .foregroundStyle(Theme.ink)
     }
 
     private func setting(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.s1) {
-            Switch(title, isOn: isOn)
-            Text(detail).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: Theme.Space.s1) {
+                Text(title).font(.ui(15, .medium)).tracking(-0.15)
+                Text(detail).font(.ui(Theme.Size.small)).foregroundStyle(Theme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .toggleStyle(TokenSwitch())
     }
 }
 
@@ -676,12 +646,13 @@ struct Row: View {
             Text(value).font(.ui(Theme.Size.small)).foregroundStyle(small ? Theme.inkMuted : Theme.ink)
                 .lineLimit(1).fixedSize().layoutPriority(2) // numbers never shrink or wrap
         }
-        .frame(minHeight: 24)
+        .frame(minHeight: small ? 24 : 28)
         .accessibilityElement(children: .combine)
     }
 
     private var titleText: some View {
         Text(title).font(.ui(Theme.Size.small)).foregroundStyle(small ? Theme.inkMuted : Theme.ink).lineLimit(1)
+            .help([title, detail].compactMap { $0 }.joined(separator: " · "))
     }
 
     @ViewBuilder private var detailText: some View {
@@ -691,19 +662,6 @@ struct Row: View {
     }
 }
 
-struct Switch: View {
-    let title: String
-    let isOn: Binding<Bool>
-    init(_ title: String, isOn: Binding<Bool>) { self.title = title; self.isOn = isOn }
-
-    var body: some View {
-        Toggle(isOn: isOn) { Text(title).font(.ui(Theme.Size.body, .semibold)) }
-            .toggleStyle(TokenSwitch())
-    }
-}
-
-/// A switch drawn from the tokens: on is a filled ink track, off is an outlined empty one,
-/// so the state reads from shape and fill, not colour alone. Takes effect immediately.
 struct TokenSwitch: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View { SwitchBody(configuration: configuration) }
 
@@ -714,19 +672,20 @@ struct TokenSwitch: ToggleStyle {
         var body: some View {
             let on = configuration.isOn
             Button { withAnimation(Theme.motionMicro(reduceMotion)) { configuration.isOn.toggle() } } label: {
-                HStack(spacing: Theme.Space.s3) {
+                HStack(alignment: .top, spacing: Theme.Space.s4) {
                     configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                    ZStack(alignment: on ? .trailing : .leading) {
-                        Capsule().fill(on ? Theme.accent : Theme.surfaceSunken)
-                            .overlay(Capsule().strokeBorder(on ? Theme.accentBorder : Theme.borderStrong, lineWidth: 1))
-                        Circle().fill(on ? Theme.onAccent : Theme.ink)
-                            .frame(width: 16, height: 16)
-                            .padding(3)
-                    }
-                    .frame(width: 40, height: 22)
-                    .padding(.trailing, 2)
+                    Capsule()
+                        .fill(on ? Theme.ink : Theme.switchOff)
+                        .overlay(alignment: on ? .trailing : .leading) {
+                            Circle()
+                                .fill(on ? Theme.surface : .white)
+                                .frame(width: 16, height: 16)
+                                .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+                                .padding(2)
+                        }
+                        .frame(width: 34, height: 20)
+                        .accessibilityHidden(true)
                 }
-                .frame(minHeight: 24)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -736,102 +695,38 @@ struct TokenSwitch: ToggleStyle {
     }
 }
 
-/// Tactile machined primary button: Glacier blue accent with Spears squircle fillet,
-/// crisp 1px border, subtle top inner highlight (`--bevel-top`), and physical 2px bottom lip (`--shadow-press-accent`).
 struct PrimaryButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     func makeBody(configuration: Configuration) -> some View {
-        BodyView(configuration: configuration)
-    }
-
-    private struct BodyView: View {
-        let configuration: Configuration
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-        var body: some View {
-            let pressed = configuration.isPressed
-            let shape = Theme.fillet(Theme.Radius.button)
-            configuration.label
-                .font(.ui(Theme.Size.small, .semibold))
-                .foregroundStyle(Theme.onAccent)
-                .padding(.horizontal, Theme.Space.s4)
-                .frame(minHeight: 36)
-                .background(
-                    ZStack {
-                        if !pressed {
-                            shape.fill(Theme.pressLipAccent).offset(y: 2)
-                        }
-                        shape.fill(Theme.accent)
-                    }
-                )
-                .overlay(
-                    Theme.fillet(Theme.Radius.button - 1)
-                        .strokeBorder(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Theme.bevelAccent, location: 0),
-                                    .init(color: Theme.bevelAccent.opacity(0), location: 0.35),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                        .padding(1)
-                )
-                .overlay(shape.strokeBorder(Theme.accentBorder, lineWidth: 1))
-                .offset(y: pressed ? 1 : 0)
-                .scaleEffect(pressed ? 0.985 : 1)
-                .animation(Theme.motionMicro(reduceMotion), value: pressed)
-        }
+        configuration.label
+            .font(.ui(Theme.Size.caption, .medium))
+            .foregroundStyle(Theme.surface)
+            .padding(.horizontal, 15)
+            .frame(minHeight: 30)
+            .background(Theme.ink, in: Capsule())
+            .opacity(!enabled ? 0.6 : configuration.isPressed ? 0.8 : 1)
+            .offset(y: configuration.isPressed && !reduceMotion ? 1 : 0)
+            .animation(Theme.motionMicro(reduceMotion), value: configuration.isPressed)
     }
 }
 
-/// Tactile machined secondary button: 32px dense desktop height, Spears squircle fillet,
-/// crisp 1px `--border-strong` edge, top inner highlight, and physical 2px bottom lip (`--shadow-press`).
 struct QuietButton: ButtonStyle {
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var enabled
+
     func makeBody(configuration: Configuration) -> some View {
-        BodyView(configuration: configuration)
-    }
-
-    private struct BodyView: View {
-        let configuration: Configuration
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-        var body: some View {
-            let pressed = configuration.isPressed
-            let shape = Theme.fillet(Theme.Radius.button)
-            configuration.label
-                .font(.ui(Theme.Size.small, .semibold))
-                .padding(.horizontal, Theme.Space.s3)
-                .frame(minHeight: 32)
-                .background(
-                    ZStack {
-                        if !pressed {
-                            shape.fill(Theme.pressLip).offset(y: 2)
-                        }
-                        shape.fill(pressed ? Theme.surfaceSunken : Theme.surfaceRaised)
-                    }
-                )
-                .overlay(
-                    Theme.fillet(Theme.Radius.button - 1)
-                        .strokeBorder(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Theme.bevelButton, location: 0),
-                                    .init(color: Theme.bevelButton.opacity(0), location: 0.35),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                        .padding(1)
-                )
-                .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 1))
-                .offset(y: pressed ? 1 : 0)
-                .scaleEffect(pressed ? 0.985 : 1)
-                .animation(Theme.motionMicro(reduceMotion), value: pressed)
-        }
+        configuration.label
+            .font(.ui(Theme.Size.caption, .medium))
+            .foregroundStyle(hovering || configuration.isPressed ? Theme.ink : Theme.inkMuted)
+            .padding(.horizontal, Theme.Space.s2)
+            .frame(minHeight: 30)
+            .background(configuration.isPressed ? Theme.border : hovering ? Theme.surfaceSunken : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.6)
+            .onHover { hovering = $0 }
     }
 }
 
@@ -843,11 +738,29 @@ struct QuietButton: ButtonStyle {
     guard let model = Model.shared, model.enforcing else { return true }
     let waiting = model.agentJobs.filter { $0.state == .paused }.count
     guard waiting > 0 else { return true }
-    let alert = NSAlert()
-    alert.messageText = "\(waiting) agent job\(waiting == 1 ? " is" : "s are") waiting their turn"
-    alert.informativeText = "If Headroom stops now, they'll all start at once, and your Mac may slow down while they run."
-    alert.addButton(withTitle: "Keep them waiting")
-    alert.addButton(withTitle: action)
+    let alert = waitingAlert(waiting: waiting, action: action)
     NSApp.activate()
     return alert.runModal() == .alertSecondButtonReturn
+}
+
+@MainActor private func waitingAlert(waiting: Int, action: String) -> NSAlert {
+    let title = "\(waiting) agent job\(waiting == 1 ? " is" : "s are") waiting their turn"
+    let detail = "If Headroom stops now, they'll all start at once, and your Mac may slow down while they run."
+    // AppKit owns the dialog and its default action. Size the text in the same face as the panel.
+    let content = NSHostingView(rootView: VStack(alignment: .leading, spacing: Theme.Space.s2) {
+        Text(title).sectionHeading().accessibilityAddTraits(.isHeader)
+        Text(detail).font(.ui(Theme.Size.caption)).foregroundStyle(.secondary)
+    }
+    .frame(width: 228, alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true))
+    content.setFrameSize(content.fittingSize)
+
+    let alert = NSAlert()
+    alert.messageText = ""
+    alert.accessoryView = content
+    alert.addButton(withTitle: "Keep them waiting")
+    alert.addButton(withTitle: action)
+    for button in alert.buttons { button.font = Theme.menuFont }
+    alert.window.setAccessibilityLabel(title)
+    return alert
 }

@@ -2,7 +2,7 @@ import AppKit
 import Observation
 import SwiftUI
 
-/// Drives the fluid warp animation and live geometry between AppKit's `NSPanel` and SwiftUI's `Panel`.
+/// Drives the transition and live geometry between AppKit's `NSPanel` and SwiftUI's `Panel`.
 @MainActor @Observable
 final class PanelPresentation {
     /// True while the panel is expanded below the toolbar; false while tucked into the status item.
@@ -11,7 +11,7 @@ final class PanelPresentation {
     var anchorX: CGFloat = 0.5
 }
 
-/// Borderless, transparent, non-activating floating panel that owns its own Spears System corners and shadow.
+/// Borderless, transparent, non-activating floating panel that owns its own corners and shadow.
 final class MenuBarPanelWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -53,10 +53,7 @@ final class PanelHostingView<Content: View>: NSHostingView<Content> {
 }
 
 /// Owns the menu bar item, the floating panel, and the Settings window.
-/// Replaces SwiftUI's `MenuBarExtra(.window)` so:
-/// 1. The outer window uses Spears System's exact 14px `superellipse(2)` squircle corners.
-/// 2. The top edge is mathematically locked to the menu bar's bottom edge — it can never drift down.
-/// 3. Opening and closing warp fluidly out of and back into the menu bar button.
+/// The top edge stays attached to the status item as the content changes.
 @MainActor
 final class MenuBarController: NSObject, NSWindowDelegate {
     static let cardWidth: CGFloat = 368
@@ -99,7 +96,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         if let button = item.button {
             button.imagePosition = .imageLeading
             button.imageHugsTitle = true
-            button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+            button.font = Theme.menuFont
             button.target = self
             button.action = #selector(toggleFromStatusItem(_:))
             button.sendAction(on: [.leftMouseDown])
@@ -308,7 +305,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         guard stage == .open else { return }
-        // If the user clicked the status item button itself, let `toggleFromStatusItem` close it once
+        // If you clicked the status item button itself, let `toggleFromStatusItem` close it once
         // instead of closing here and immediately reopening on the button's action.
         if let button = statusItem?.button, let buttonWindow = button.window {
             let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
@@ -334,6 +331,9 @@ final class MenuBarController: NSObject, NSWindowDelegate {
             defer: false
         )
         win.title = "Headroom Settings"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.backgroundColor = NSColor(Theme.surface)
         win.isReleasedWhenClosed = false
         win.contentView = host
         win.center()
@@ -343,8 +343,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 }
 
-/// Wraps `Panel` with Spears System's exact 14px `superellipse(2)` squircle shell, machined top bevel,
-/// 3-layer ambient shadow, and Apple-style fluid spring warp into/out of the menu bar status item.
+/// Fade and scale from the status item, leaving the top edge in place.
 struct MenuBarShell: View {
     let model: Model
     let presentation: PanelPresentation
@@ -358,21 +357,14 @@ struct MenuBarShell: View {
     var body: some View {
         let open = presentation.isPresented
         let anchor = UnitPoint(x: presentation.anchorX, y: 0)
-        let enterAnim: Animation? = reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84, blendDuration: 0)
-        let exitAnim: Animation? = reduceMotion ? nil : .timingCurve(0.4, 0, 0.2, 1, duration: 0.17)
-
         Panel(model: model, onOpenSettings: onOpenSettings)
+            // Measure at full height before resizing the window, so the previous frame can't shrink the type.
+            .fixedSize(horizontal: false, vertical: true)
             .spearsPanelSurface()
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeightChange($0) }
-            .scaleEffect(
-                x: open || reduceMotion ? 1.0 : 0.38,
-                y: open || reduceMotion ? 1.0 : 0.12,
-                anchor: anchor
-            )
-            .offset(y: open || reduceMotion ? 0 : -14)
-            .blur(radius: open || reduceMotion ? 0 : 2.5)
+            .scaleEffect(open || reduceMotion ? 1 : 0.97, anchor: anchor)
             .opacity(open ? 1 : 0)
-            .animation(open ? enterAnim : exitAnim, value: open)
+            .animation(open ? Theme.motionEnter(reduceMotion) : Theme.motionExit(reduceMotion), value: open)
             .padding(.top, topGap)
             .padding(.horizontal, shadowSide)
             .padding(.bottom, shadowBottom)

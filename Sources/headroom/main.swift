@@ -17,7 +17,6 @@ var keep: [DispatchSourceSignal] = []
 func hookNote(command: String, status: MemoryStatus) -> String? {
     let reserve = Governor.defaultReserve(status.totalBytes)
     // Same strict figure the governor plans with, so the advice matches what it will allow.
-    let spare = UInt64(max(0, Governor.plannable(status) - Int64(reserve)))
     // Only the programs the command runs, named the way Headroom names jobs. Matched on words anywhere in the command,
     // a timer (`perl -e 'alarm 10; exec …'`) drew a note about a 2.8 GB `perl alarm`, and `echo blender` one about Blender.
     // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
@@ -31,13 +30,19 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     // memory, and a note on every command would teach agents to ignore it.
     // At most once every 5 minutes, so it stays a signal and doesn't become noise.
     let warned = FastPath.stateDir + "/hook-warned"
-    if status.pressure != .normal, FastPath.now() - (FastPath.modified(warned) ?? 0) > 300 {
+    if status.pressure == .unknown {
+        lines.append("Can't check memory pressure. Open Headroom before starting a heavy job.")
+    } else if status.pressure != .normal, FastPath.now() - (FastPath.modified(warned) ?? 0) > 300 {
         FastPath.touch(warned)
-        lines.append("Memory is tight on this Mac: \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Avoid starting new heavy processes; finish or stop running ones first.")
+        lines.append("Memory is tight. \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Let running jobs finish before starting more heavy work.")
     }
-    for p in heavy.prefix(3) {
-        let fit = Int(spare / max(p.peak, 1))
-        lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. " + (fit == 0 ? "None fit right now: wait for others to finish." : "About \(fit) can run at once right now."))
+    if !heavy.isEmpty {
+        let reserved = Runner.activeBatches().reduce(Int64(0)) { $0 + Int64($1.reserved) }
+        let spare = status.pressure == .normal ? UInt64(max(0, Governor.plannable(status) - Int64(reserve) - reserved)) : 0
+        for p in heavy.prefix(3) {
+            let fit = Int(spare / max(p.peak, 1))
+            lines.append("`\(p.signature)` peaks at about \(formatBytes(p.peak)) per process. " + (fit == 0 ? "Wait for other jobs to finish." : "About \(fit) can run at once right now."))
+        }
     }
     // No advice to use `headroom run` for parallel launches: the watcher now holds crowds on its own,
     // and in a week of logs only 3 of the 15 sessions told about it ever used it.
@@ -64,10 +69,11 @@ func printJSON<T: Encodable>(_ v: T) {
 switch command {
 case "status":
     if json { printJSON(report); break }
-    print("\(formatBytes(s.availableBytes)) truly free of \(formatBytes(s.totalBytes))  ·  pressure \(s.pressure.rawValue)  ·  on disk \(formatBytes(s.swapUsedBytes))\n")
+    let swap = s.swapUsedBytes.map(formatBytes) ?? "unknown"
+    print("\(formatBytes(s.availableBytes)) truly free of \(formatBytes(s.totalBytes))  ·  pressure \(s.pressure.rawValue)  ·  on disk \(swap)\n")
     for g in report.groups.prefix(12) {
         let top = g.members.prefix(3).map { "\($0.label) \(formatBytes($0.proc.footprint))" }.joined(separator: ", ")
-        print(String(format: "%9@  %@", formatBytes(g.bytes), g.title), g.kind == .app ? "" : "  — \(top)")
+        print(String(format: "%9@  %@", formatBytes(g.bytes), g.title), g.helperCount ?? (g.kind == .app ? "" : "  — \(top)"))
     }
     if !report.leftovers.isEmpty {
         let total = report.leftovers.reduce(0) { $0 + $1.bytes }
@@ -92,6 +98,7 @@ case "chats":
     if json { printJSON(report.sessions); break }
     func ago(_ d: Date) -> String { let m = Int(Date().timeIntervalSince(d) / 60); return m >= 120 ? "\(m / 60) h" : "\(m) min" }
     let done = report.sessions.filter { $0.shouldClose() }
+    if report.codexBytes > 0 { print("\(formatBytes(report.codexBytes))  Codex service (shared across chats)") }
     for c in report.sessions {
         let state = c.shouldClose() ? "finished \(ago(c.finishedSince!)) ago, will close"
             : c.finishedSince.map { "finished \(ago($0)) ago" }
@@ -110,7 +117,9 @@ case "clean":
     let others = report.leftovers.count - mine.count
     let freed = stop(mine.flatMap(\.procs))
     let note = others > 0 ? " \(others) more in other projects: see `headroom leftovers`, then `headroom stop <pid>` or `headroom clean --all`." : ""
-    print((mine.isEmpty ? "Nothing to clean here." : "Stopped \(mine.count) leftover\(mine.count == 1 ? "" : "s"), freed \(formatBytes(freed)).") + note)
+    let count = mine.filter { !$0.root.proc.stillAlive }.count
+    let message = count == 0 ? "Nothing stopped." : "Stopped \(count) leftover\(count == 1 ? "" : "s"), freed \(formatBytes(freed))."
+    print((mine.isEmpty ? "Nothing to clean here." : message) + note)
 
 case "stop":
     // Stop one leftover (and what it started) by pid.
@@ -259,6 +268,13 @@ case "disk":
     }
 
 case "report":
+    let now = Date().timeIntervalSince1970
+    let exits = Measure.read("helper-exits.jsonl").compactMap { row -> UInt64? in
+        guard let at = row["at"] as? Double, (0..<86400).contains(now - at) else { return nil }
+        return row["bytes"] as? UInt64
+    }
+    let total = exits.reduce(0, +)
+    print("Headroom closed \(exits.count) Codex helper\(exits.count == 1 ? "" : "s") in the last 24 hours (\(formatBytes(total)) total before closing).")
     // Before and after crowd holding, judged by rules fixed in Measure.swift before the new data came in.
     // Only the fields the report uses, decoded in one pass: the decisions log holds tens of thousands of lines.
     struct Decision: Decodable { let v: Int?; let kind: String?; let waited_s: Int? }
@@ -438,6 +454,10 @@ case "check":
     let given = args.dropFirst().first { !$0.hasPrefix("--") }
     guard let needGB = given.map(Double.init) ?? 2, needGB.isFinite, needGB >= 0 else {
         print("check needs a number of gigabytes, like headroom check 3"); exit(2)
+    }
+    guard s.pressure != .unknown else {
+        print("Can't check memory pressure. Open Headroom and try again.")
+        exit(1)
     }
     let ok = Double(s.availableBytes) / 1_073_741_824 >= needGB && s.pressure == .normal
     print(ok ? "ok: \(formatBytes(s.availableBytes)) free" : "low: \(formatBytes(s.availableBytes)) free, pressure \(s.pressure.rawValue)")

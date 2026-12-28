@@ -12,7 +12,7 @@ import Foundation
         func kind(_ command: String) -> String { Runner.signature(command, peak: governor.profiles.peak) }
         precondition(kind("headroom") == "headroom status")
         precondition(kind("headroom check 3") == "headroom check")
-        precondition(kind("headroom hook") == "headroom hook")
+        precondition(kind("headroom hook --codex") == "headroom hook")
         precondition(kind("headroom disk share") == "headroom disk share")
         precondition(kind("headroom check 3 && python3 work.py") == "python work.py")
         precondition(kind("headroom run -j 1 -- python3 work.py") == "python work.py")
@@ -32,7 +32,7 @@ import Foundation
         precondition(estimate(script) == 256)
         governor.remember(script, now: now)
         precondition(estimate(script) == 256)
-        precondition(estimate(script, safe: false) > 4096)
+        precondition(estimate(script, safe: false) == 256)
         script.treePeak = 3072 * mib
         governor.remember(script, now: now)
         precondition(estimate(script) >= 3072)
@@ -46,7 +46,7 @@ import Foundation
         governor.profiles.record("Python", peak: 5426 * mib, cores: nil, seconds: 1)
         other.signature = "python -"
         precondition(estimate(other) == 256)
-        precondition(estimate(other, safe: false) > 6144)
+        precondition(estimate(other, safe: false) == 256)
         other.signature = "headroom check"
         precondition(estimate(other) < 32)
 
@@ -57,6 +57,32 @@ import Foundation
         peers.include(worker, now: now)
         precondition(estimate(script, peers) >= 3072)
         precondition(estimate(other, peers) < 32)
+        for name in ["git status", "git rev-parse", "head", "jq", "grep"] {
+            other.signature = name
+            precondition(estimate(other, peers, safe: false) < 32)
+        }
+        governor.profiles.record("jq", peak: 512 * mib, cores: nil, seconds: 1)
+        other.signature = "jq"
+        precondition(estimate(other, safe: false) >= 512)
+        precondition(Governor.tinyGroup(estimate: 8 << 20, copies: 12))
+        precondition(!Governor.tinyGroup(estimate: 25 << 20, copies: 24))
+        precondition(!Governor.tinyGroup(estimate: 25 << 20, copies: 6))
+        precondition(!Governor.tinyGroup(estimate: 32 << 20, copies: 1))
+        precondition(!Governor.needsRoom(16 << 20, room: 0, pressure: .critical, braking: true))
+        precondition(Governor.needsRoom(300 << 20, room: 200 << 20, pressure: .normal, braking: false))
+        precondition(Governor.needsRoom(300 << 20, room: 1 << 30, pressure: .warning, braking: false))
+        precondition(!Governor.needsRoom(300 << 20, room: 1 << 30, pressure: .normal, braking: false))
+        precondition(Classify.isAgent("/tmp/codex", []))
+        precondition(Classify.isAgent("/tmp/claude", []))
+        precondition(!Classify.isAgent("/usr/bin/grep", ["grep"]))
+        let sample = MemoryStatus.Sample(at: 50, total: 1024, headroom: 50, swap: 99, pressure: .warning)
+        try! JSONEncoder().encode(sample).write(to: MemoryStatus.Sample.url)
+        precondition(MemoryStatus.Sample.latest(now: 52, total: 1024)?.swap == 99)
+        precondition(MemoryStatus.Sample.latest(now: 55, total: 1024) == nil)
+        precondition(MemoryStatus.Sample.latest(now: 49, total: 1024) == nil)
+        precondition(MemoryStatus.Sample.latest(now: 52, total: 2048) == nil)
+        try! Data("broken".utf8).write(to: MemoryStatus.Sample.url)
+        precondition(MemoryStatus.Sample.latest(now: 52, total: 1024) == nil)
         worker.signature = "node processChild.js"
         worker.treePeak = 213 * mib
         governor.profiles.record(worker.signature, peak: 193335889, cores: nil, seconds: 4)
@@ -82,5 +108,6 @@ import Foundation
         MemorySpike.observe(Double(500 * mib), job: "python -c", room: room, now: spike.addingTimeInterval(0.5))
         let events = Measure.read("spikes.jsonl")
         precondition(events.count == 1 && events[0]["program"] as? String == "git grep")
+        print("Admission and memory checks passed")
     }
 }

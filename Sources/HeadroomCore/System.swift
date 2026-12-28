@@ -4,9 +4,9 @@ import Foundation
 /// How the kernel itself rates memory right now. This is the same signal macOS uses
 /// to decide when to compress and swap, so we trust it over any "RAM used" math.
 public enum Pressure: String, Codable, Comparable {
-    case normal, warning, critical
+    case unknown, normal, warning, critical
     public static func < (a: Pressure, b: Pressure) -> Bool {
-        let order: [Pressure] = [.normal, .warning, .critical]
+        let order: [Pressure] = [.unknown, .normal, .warning, .critical]
         return order.firstIndex(of: a)! < order.firstIndex(of: b)!
     }
 }
@@ -15,7 +15,7 @@ public struct MemoryStatus: Codable {
     public let totalBytes: UInt64
     /// Memory macOS says it can hand out before it starts squeezing (kern.memorystatus_level).
     public let headroomBytes: UInt64
-    public let swapUsedBytes: UInt64
+    public let swapUsedBytes: UInt64?
     public let compressedBytes: UInt64
     /// Memory you can have without squeezing anyone: free, plus caches the kernel can drop instantly.
     /// Stricter than headroomBytes, which assumes other apps can be compressed further.
@@ -26,6 +26,8 @@ public struct MemoryStatus: Codable {
     /// that appears was squeezed out of someone else, not freed.
     public let squeezedBytes: UInt64
     public let pressure: Pressure
+    public enum Source: String, Codable { case system, watcher, unavailable }
+    public let source: Source?
 
     public var headroomFraction: Double { Double(headroomBytes) / Double(totalBytes) }
 
@@ -38,13 +40,39 @@ public struct MemoryStatus: Codable {
     /// Asked for once: each call adds a reference to the port that is never given back.
     private static let host = mach_host_self()
 
-    /// `swapSize: false` skips how big the swap files are, the slowest question here (the kernel walks its swap
-    /// files): the watcher decides on swapping happening now, not on its total.
+    // Some sandboxes allow VM statistics but hide the pressure and swap sysctls.
+    // Share only machine counters. A reader must never republish its fallback.
+    struct Sample: Codable {
+        let at: Double
+        let total, headroom, swap: UInt64
+        let pressure: Pressure
+        static let url = URL(fileURLWithPath: FastPath.stateDir + "/memory.json")
+
+        static func latest(now: Double, total: UInt64) -> Sample? {
+            guard let data = try? Data(contentsOf: url), data.count < 1024,
+                  let s = try? JSONDecoder().decode(Self.self, from: data),
+                  (0..<5).contains(now - s.at), total == s.total, total > 0, s.headroom <= total,
+                  s.pressure != .unknown else { return nil }
+            return s
+        }
+    }
+
+    func publish(at now: Double) {
+        guard source == .system, let swap = swapUsedBytes else { return }
+        let sample = Sample(at: now, total: totalBytes, headroom: headroomBytes, swap: swap, pressure: pressure)
+        try? JSONEncoder().encode(sample).write(to: Sample.url, options: .atomic)
+    }
+
+    /// The watcher skips the slower swap-size query between published samples.
     public static func read(swapSize: Bool = true) -> MemoryStatus {
         let total = Self.total
-        let level: Int32 = levelMIB.read() ?? 100
-        let rawPressure: Int32 = pressureMIB.read() ?? 1
-        let swap: xsw_usage = swapSize ? swapMIB.read() ?? xsw_usage() : xsw_usage()
+        let level: Int32? = levelMIB.read()
+        let rawPressure: Int32? = pressureMIB.read()
+        let swap: xsw_usage? = swapSize ? swapMIB.read() : nil
+        let direct = rawPressure != nil && level != nil && (!swapSize || swap != nil)
+        let shared = direct ? nil : Sample.latest(now: FastPath.now(), total: total)
+        let pressure: Pressure = rawPressure.map { $0 >= 4 ? .critical : $0 >= 2 ? .warning : $0 == 1 ? .normal : .unknown }
+            ?? shared?.pressure ?? .unknown
 
         var vm = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
@@ -62,13 +90,14 @@ public struct MemoryStatus: Codable {
 
         return MemoryStatus(
             totalBytes: total,
-            headroomBytes: total * UInt64(max(0, level)) / 100,
-            swapUsedBytes: swap.xsu_used,
+            headroomBytes: level.map { total * UInt64(max(0, min(100, $0))) / 100 } ?? shared?.headroom ?? available * page,
+            swapUsedBytes: swap?.xsu_used ?? shared?.swap,
             compressedBytes: UInt64(vm.compressor_page_count) * page,
             availableBytes: available * page,
             swapouts: vm.swapouts,
             squeezedBytes: (vm.total_uncompressed_pages_in_compressor + vm.swapouts) * page,
-            pressure: rawPressure >= 4 ? .critical : rawPressure >= 2 ? .warning : .normal
+            pressure: pressure,
+            source: direct ? .system : shared == nil ? .unavailable : .watcher
         )
     }
 }
@@ -130,15 +159,20 @@ public struct Proc: Codable, Identifiable {
     init(pid: Int32, info: proc_bsdinfo) {
         self.pid = pid
         ppid = Int32(info.pbi_ppid)
-        started = Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec))
+        started = Date(timeIntervalSince1970: startTime(info))
         facts = Proc.fixedFacts(pid, info)
         cwd = facts.isDev ? Proc.workingDirectory(pid) : nil
+        let usage = Proc.usage(pid)
+        footprint = usage?.ri_phys_footprint ?? 0
+        cpuNanos = usage.map { machToNanos($0.ri_user_time + $0.ri_system_time) } ?? 0
+    }
+
+    static func usage(_ pid: Int32) -> rusage_info_v4? {
         var usage = rusage_info_v4()
         let ok = withUnsafeMutablePointer(to: &usage) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         } == 0
-        footprint = ok ? usage.ri_phys_footprint : 0
-        cpuNanos = ok ? machToNanos(usage.ri_user_time + usage.ri_system_time) : 0
+        return ok ? usage : nil
     }
 
     /// Start time and short name: pids get reused, and a fork seen before it becomes its program (exec) still has its
@@ -201,6 +235,12 @@ public struct Proc: Codable, Identifiable {
         return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
     }
 
+    static func hasChildren(_ pid: Int32) -> Bool {
+        var child: Int32 = 0
+        errno = 0
+        return proc_listchildpids(pid, &child, Int32(MemoryLayout.size(ofValue: child))) != 0 || errno != 0
+    }
+
     static func workingDirectory(_ pid: Int32) -> String? {
         var vpi = proc_vnodepathinfo()
         let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
@@ -254,8 +294,8 @@ public struct Proc: Codable, Identifiable {
 
     /// True if this pid still refers to the same process we saw (pids get reused).
     public var stillAlive: Bool {
-        guard let info = Proc.bsdInfo(pid) else { return false }
-        return TimeInterval(info.pbi_start_tvsec) == started.timeIntervalSince1970
+        guard pid > 1, let info = Proc.bsdInfo(pid), info.pbi_uid == getuid() else { return false }
+        return Date(timeIntervalSince1970: startTime(info)) == started
     }
 }
 

@@ -54,7 +54,7 @@ public final class Governor {
         public internal(set) var signature: String
         /// Copies one parent started at once: its pid and the burst. Nil for jobs that can't be part of a crowd.
         public internal(set) var crowd: String?
-        /// An agent started by another agent or a script (like `claude -p`). Held only at birth, never mid-task.
+        /// Agents are observed for memory use and never held.
         public internal(set) var isAgent: Bool
         /// It has become its own program: its kind differs from its parent's. A copy just forked from a shell still
         /// carries the shell's name, and nothing learned about the shell says anything about what it will turn into.
@@ -84,8 +84,6 @@ public final class Governor {
         /// It ran alongside another copy of itself. Only these teach sizes: a script's one-off forks (like
         /// `$(seq 16)`) finish at 1 MB and would make its background copies look small just before they grow.
         var inCrowd = false
-        /// What was stopped along with it (it and its children), so exactly those are resumed.
-        var frozen: [Int32: TimeInterval] = [:]
         /// It really was sent SIGSTOP, whatever the mode is now. Waking follows this, not the mode: switching to
         /// watching first changed the mode, so the release that followed thought nothing had been stopped, and the
         /// held copies stayed frozen with no record left to wake them.
@@ -173,6 +171,7 @@ public final class Governor {
         let isProofJob: Bool
         /// A `headroom run` batch: what it starts was admitted before it started.
         let isRunner: Bool
+        let isHelper: Bool
         /// Its working folder: which repo, and so which code, it ran on.
         let folder: String?
     }
@@ -208,6 +207,7 @@ public final class Governor {
     }
     private var scans = 0
     private var lastTick: Date?
+    private var lastPublished = Date.distantPast
     /// Each parent's latest burst of children: when the last one was born, and the burst's name.
     private var bursts: [Int32: (last: TimeInterval, id: TimeInterval)] = [:]
     /// A crowd is the children one parent started within 2 s of each other, whatever they're called. A copy's name
@@ -307,8 +307,16 @@ public final class Governor {
 
     /// One look at the system and one round of decisions. Call ~10 times a second; `headroom bench-tick` measures its cost.
     public func tick() {
-        status = MemoryStatus.read(swapSize: false)
         let now = Date()
+        let elapsed = now.timeIntervalSince(lastPublished)
+        let publish = elapsed >= 2 || elapsed < 0
+        let previous = status.pressure
+        status = MemoryStatus.read(swapSize: publish)
+        if publish || status.pressure != previous {
+            if !publish { status = MemoryStatus.read() }
+            status.publish(at: now.timeIntervalSince1970)
+            lastPublished = now
+        }
         episodes.tick(status, agentPids: Set(jobs.keys), held: jobs.values.filter { $0.state == .paused }.count, now: now)
         var next: [Int32: Job] = [:]
         for lite in scanManaged() {
@@ -317,7 +325,7 @@ public final class Governor {
                 job = old
                 (job.ppid, job.name, job.signature, job.isAgent, job.hatched) = (lite.ppid, lite.name, lite.signature, lite.isAgent, lite.hatched)
                 (job.args, job.folder) = (lite.args, lite.folder)
-                job.crowd = job.crowd ?? lite.crowd.map { burst($0, lite.started) }
+                job.crowd = lite.crowd.map { job.crowd ?? burst($0, lite.started) }
             } else {
                 job = Job(pid: lite.pid, ppid: lite.ppid, started: lite.started, name: lite.name, signature: lite.signature,
                           crowd: lite.crowd.map { burst($0, lite.started) }, isAgent: lite.isAgent, hatched: lite.hatched)
@@ -325,7 +333,7 @@ public final class Governor {
                 // Only a newborn can be held. Anything older when first seen (say, when Headroom starts) has
                 // already begun its work, and holding it would be freezing it mid-task.
                 job.seen = now.timeIntervalSince1970 - lite.started > 1
-                setpriority(PRIO_PROCESS, id_t(lite.pid), 5) // let your own apps win the CPU
+                if lite.crowd != nil, lite.hatched { setpriority(PRIO_PROCESS, id_t(lite.pid), 5) }
             }
             sample(&job, now: now)
             next[lite.pid] = job
@@ -365,24 +373,19 @@ public final class Governor {
             let calm = next[pid]!.treeGrowthPerSec < max(Double(1 << 20), Double(after) / 20)
             next[pid]!.calmSince = calm ? next[pid]!.calmSince ?? now.timeIntervalSince1970 : nil
         }
-        children = kids
 
         // A held job that stops counting as agent work must never drop off the list while stopped: nothing would
         // ever resume it. It happened to the last copy of an agent crowd, which then looks like a session you opened,
         // and it stayed frozen for 20 minutes. Let it go first. It's still running, so it teaches nothing yet.
         var letGo: Set<Int32> = []
-        for (pid, old) in jobs where old.state == .paused && next[pid] == nil {
+        for (pid, old) in jobs where old.state == .paused && next[pid]?.crowd == nil {
             guard let i = Proc.bsdInfo(pid), startTime(i) == old.started else { continue }
             resume(pid, why: "it no longer counts as agent work")
+            if next[pid] != nil { next[pid]?.state = .running; next[pid]?.stopped = false; next[pid]?.pausedAt = nil }
             letGo.insert(pid)
         }
         for (pid, old) in jobs where next[pid]?.started != old.started {
             if letGo.contains(pid) { decisions[pid] = nil; continue }
-            // A held job killed while paused leaves its children frozen, and nobody else will wake them: an orphaned
-            // `git status` sat stopped for 15 minutes. Wake every child still alive.
-            if old.stopped {
-                for (c, t) in old.frozen where c != pid { if let i = Proc.bsdInfo(c), startTime(i) == t { kill(c, SIGCONT) } }
-            }
             // A finished copy has shown its crowd's true size, if it was a real copy: a script's one-off fork with the
             // same name (`$(seq 16)`) finished at 0 MB and let 12 waiting copies in at once.
             remember(old, now: now)
@@ -415,17 +418,32 @@ public final class Governor {
     static let growing = Double(20 << 20)   // bytes/s: still allocating
     /// Looks closer together than this don't update growth rates.
     static let minRateGap = 0.05
-    /// A job this big waits for room even when it's the only one of its kind.
+    /// Guard against a large estimate even if it came from a sibling.
     static let bigBytes: Int64 = 1 << 30
-    /// What a lone big job is measured against: memory that's free right now, minus what other batches have reserved.
-    static func reallyFree(_ s: MemoryStatus) -> Int64 { Int64(s.availableBytes) - Int64(Runner.reservedByOthers()) }
-    /// A copy of a kind of job that finished under this size, time after time in the last hour, is never held: holding it keeps almost nothing free and stalls whoever
-    /// waits on it. In 1.7 days, 46,653 of 48,885 holds hit jobs that never passed 32 MB (`weft`, `git`, `tail`),
+    /// In 1.7 days, 46,653 of 48,885 holds hit jobs that never passed 32 MB (`weft`, `git`, `tail`),
     /// which waited 63 hours between them, mostly while 3 GB or more was truly free: the room sum had gone
     /// below zero on what running copies might still grow into.
     static let tinyBytes: Int64 = 32 << 20
+
+    // A single small worker can finish before we see its short-lived child.
+    // Don't waive the budget for a whole burst on that one measurement.
+    static func tinyGroup(estimate: Int64, copies: Int) -> Bool {
+        estimate < tinyBytes && estimate * Int64(copies) < Int64(heavyBytes)
+    }
+
     /// A crowd copy whose size isn't known yet is counted as needing this much until it shows its size.
     static let unknownCost: Int64 = 256 << 20
+
+    // Basic probes often share a pipe with a larger command. Holding either
+    // end can strand the entire pipe. A real heavy measurement takes priority.
+    static func isProbe(_ signature: String) -> Bool {
+        isCheck(signature) || ["head", "tail", "date", "pwd", "wc", "grep", "tput", "jq",
+            "git rev-parse", "git status", "git merge-base", "git check-ignore", "git ls-files"].contains(signature)
+    }
+
+    static func needsRoom(_ estimate: Int64, room: Int64, pressure: Pressure, braking: Bool) -> Bool {
+        estimate >= Int64(heavyBytes) && (estimate > room || pressure != .normal || braking)
+    }
 
     /// A job has "settled" once it has run half a second and all but stopped growing: under 5% of its
     /// size a second (a fixed speed would call a small job that loads slowly "done" halfway through).
@@ -459,18 +477,17 @@ public final class Governor {
         // known about that name: the script's own short forks (`$(seq 16)`) finish at 0 MB, and on that word 11 copies
         // of a 55 MB job were let in at once (610 MB against a 315 MB limit).
         let history = job.hatched ? [recentPeak(key, now: now), profiles.peak(job.signature)].compactMap { $0 }.max() : nil
+        if job.hatched, Self.isProbe(job.signature), (history ?? 0) < Self.tinyBytes {
+            return Int64(max(16 << 20, history ?? 0))
+        }
         // A different inline program or stdin stream can be arbitrarily large or small.
-        // Under normal conditions start one as an unknown, still counting its peers.
+        // Never borrow another script's multi-GB peak, even during a warning.
         if job.hatched, Self.anonymousPython(job.signature) {
             var peak = largest ?? 0
             if let r = recentPeaks[key], key != job.signature, now.timeIntervalSince(r.seen) < 3600 {
                 peak = max(peak, r.peaks.max() ?? 0)
             }
-            if !canRefine { peak = max(peak, history ?? 0) }
             return max(Self.unknownCost, Int64(peak) * 6 / 5)
-        }
-        if job.hatched, Self.isCheck(job.signature) {
-            return Int64(max(16 << 20, history ?? 0)) * 6 / 5
         }
         // Two finished runs of this exact command can outweigh an unrelated inline script.
         // Still budget at least one unknown job, even for a one-line print.
@@ -498,14 +515,12 @@ public final class Governor {
     private var deciding = false, pausedChanged = false, pendingLog: [String] = []
     /// Holds decided this round, stopped only after the paused list is saved. Stopping first left a gap: a watcher
     /// killed in it left a copy frozen with no record of it, and the next watcher never woke it.
-    private var pendingStops: [Int32: [Int32]] = [:]
-    /// Each job's children, from the last tick: lets a hold stop a copy's whole tree without searching every job.
-    private var children: [Int32: [Int32]] = [:]
+    private var pendingStops: [Int32: String] = [:]
     private func decide(now: Date) {
         deciding = true
         defer {
-            deciding = false
             if pausedChanged { pausedChanged = false; commitPaused() }
+            deciding = false
             if !pendingLog.isEmpty { Self.appendLog(pendingLog); pendingLog = [] }
         }
         let crowdJobs = jobs.values.filter { $0.crowd != nil }
@@ -528,9 +543,11 @@ public final class Governor {
         squeezeLog.removeAll { now.timeIntervalSince($0.at) > 60 }
         let base = squeezeLog.first?.bytes ?? status.squeezedBytes
         let squeezed = status.squeezedBytes > base ? status.squeezedBytes - base : 0
+        let reserved = Self.testBudget == nil ? Int64(Runner.reservedByOthers()) : 0
+        let free = Int64(status.availableBytes) - reserved
         var room: Int64
         if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
-        else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) }
+        else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) - reserved }
         // Collect settled sizes once per round, even for a burst of distinct commands.
         var peaks = crowdPeaks
         for j in crowdJobs where j.state == .running && settled(j, now: now) {
@@ -538,9 +555,6 @@ public final class Governor {
         }
         let spike = MemorySpike.active(at: Date())
         let canRefine = status.pressure == .normal && now >= brakeUntil && !spike
-        // Read at most once per round: it lists and decodes every batch's status file.
-        var freeNow: Int64?
-        func reallyFree() -> Int64 { if freeNow == nil { freeNow = Self.reallyFree(status) }; return freeNow! }
         var costs: [String: Int64?] = [:]
         // Remembered per kind of job within a group, not per group. A group is whatever one parent started in a burst,
         // and the estimate depends on the kind: kept per group, one unknown `sleep` in the burst made 24 known-tiny
@@ -557,8 +571,7 @@ public final class Governor {
                 let size = Int64(max(recent, profiles.peak(j.signature) ?? 0)) * 6 / 5
                 if size < Self.tinyBytes { own = size }
             }
-            let safe = canRefine && (!Self.anonymousPython(j.signature) || reallyFree() >= Self.bigBytes)
-            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: safe)
+            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: canRefine)
             costs[key] = c
             return c
         }
@@ -600,17 +613,19 @@ public final class Governor {
             // One such copy a minute across all crowds, not one per crowd: 8 crowds held at once would let 8 go together.
             // And never one known to need 1 GB or more than is really free.
             let longWait = waited >= 600 && (!braking || waited >= 1800) && now.timeIntervalSince(lastLongWait) > 60
-                && (n < Self.bigBytes || n <= reallyFree())
+                && (n < Self.bigBytes || n <= free)
             let stuck = (room > 0 || longWait) && now.timeIntervalSince(lastProgress[j.crowd!] ?? now) > 60
             let alone = !othersRunning(j)
             // Only on the word of copies that have finished: a running copy that looks settled at 9 MB may be about
             // to load 50, and trusting it let a whole swarm through at once (1,313 MB against a 315 MB limit).
-            let tiny = recentPeak(j.signature, now: now) != nil && costOf(j).map { $0 < Self.tinyBytes } ?? false
-            let fits = !braking && (n <= room || tiny)
-            // A copy with nothing else in its group goes even without room, so every group moves. Not one known to need
-            // 1 GB or more than is really free (not the cautious room above, which would hold everyday test runs):
-            // a lone 6 GB Blender started with 100 MB free and froze the Mac. It waits at most 10 minutes.
-            let tooBig = n >= Self.bigBytes && n > reallyFree() && waited < 600
+            let probe = Self.isProbe(j.signature)
+            let tiny = j.hatched && (probe || recentPeak(j.signature, now: now) != nil)
+                && (costOf(j).map { Self.tinyGroup(estimate: $0, copies: probe ? 1 : members[j.crowd!]!.count) } ?? false)
+            let fits = tiny || (!braking && n <= room)
+            // A known heavy job needs the same budget even when it runs alone.
+            let known = profiles.peak(j.signature) != nil && !Self.isGenericName(j.signature)
+            let tooBig = waited < 600 && ((n >= Self.bigBytes && n > free)
+                || (known && Self.needsRoom(n, room: room, pressure: status.pressure, braking: braking)))
             let spikeWait = spike && n >= Self.tinyBytes && waited < MemorySpike.seconds
             if !spikeWait && !tooBig && (fits || alone || stuck) {
                 if j.state == .paused {
@@ -627,17 +642,17 @@ public final class Governor {
                 if lastProgress[j.crowd!] == nil { lastProgress[j.crowd!] = now }
                 let copies = members[j.crowd!]!.count
                 hold(j.pid, why: spikeWait ? "memory use is rising quickly" : copies > 1 ? "waiting for room: \(copies) copies of \(j.name) started at once"
-                    : "waiting for room: it needs about \(formatBytes(UInt64(n))) and \(formatBytes(UInt64(max(0, reallyFree())))) is free")
+                    : "waiting for room to start a \(formatBytes(UInt64(n))) job")
+                if jobs[j.pid]?.state == .running {
+                    runningIn[j.crowd!]! += 1
+                    room -= n
+                }
             }
         }
     }
 
     private func sample(_ job: inout Job, now: Date) {
-        var usage = rusage_info_v4()
-        let ok = withUnsafeMutablePointer(to: &usage) {
-            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(job.pid, RUSAGE_INFO_V4, $0) }
-        } == 0
-        guard ok else { return }
+        guard let usage = Proc.usage(job.pid) else { return }
         let cpu = machToNanos(usage.ri_user_time + usage.ri_system_time)
         let dt = now.timeIntervalSince(job.sampledAt)
         // Too soon for a rate: note the peak only. Taking the footprint too would make the next rate compare
@@ -657,36 +672,31 @@ public final class Governor {
 
     // MARK: - Pause and resume
 
-    /// Holds a newborn crowd copy and everything it started, before it has taken anything.
+    /// A job with children has already started work. Never freeze its tree.
     func hold(_ pid: Int32, why: String) {
-        guard var j = jobs[pid], j.state == .running else { return }
-        var tree = [pid: j.started], stack = [pid]
-        while let p = stack.popLast() {
-            // A child can't be older than its parent: one that is was adopted by a reused pid, and isn't ours to stop.
-            for c in children[p] ?? [] where tree[c] == nil {
-                if let cj = jobs[c], cj.started >= tree[p]! { tree[c] = cj.started; stack.append(c) }
-            }
-        }
-        j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0; j.frozen = tree
+        guard var j = jobs[pid], j.state == .running, !j.isAgent, j.hatched,
+              j.tree == j.footprint, j.cpuNanos < 50_000_000, j.peak < Self.tinyBytes else { return }
+        j.state = .paused; j.pausedAt = Date(); j.growthPerSec = 0
         jobs[pid] = j
         // Recorded on disk before it's stopped, so a watcher that dies at any moment never strands it.
-        if mode == .enforce { pendingStops[pid] = [pid] + tree.keys.filter { $0 != pid } }
+        if mode == .enforce { pendingStops[pid] = why }
+        else { recordHold(j, why: why) }
         if deciding { pausedChanged = true } else { commitPaused() }
+    }
+
+    private func recordHold(_ j: Job, why: String) {
         log("\(mode == .watch ? "Would hold" : "Holding") \(j.name) (\(formatBytes(j.tree))) — \(why)")
-        if decisions[pid] == nil { decisions[pid] = (Date(), j.tree, mode.rawValue, "hold") }
+        if decisions[j.pid] == nil { decisions[j.pid] = (Date(), j.tree, mode.rawValue, "hold") }
         episodes.decisionMade(at: Date())
     }
 
     public func resume(_ pid: Int32, why: String) {
         guard var j = jobs[pid], j.state == .paused else { return }
         // Held and let go in the same round: it was never stopped, so there's nothing to wake.
-        // Each child only if it's still the same process: one killed while frozen may have handed its pid to a stranger,
-        // and waking that could resume something you stopped with Ctrl-Z.
-        if pendingStops.removeValue(forKey: pid) == nil, j.stopped {
-            for (c, t) in j.frozen where c != pid { if let i = Proc.bsdInfo(c), startTime(i) == t { kill(c, SIGCONT) } }
+        if pendingStops.removeValue(forKey: pid) == nil, j.stopped, let i = Proc.bsdInfo(pid), startTime(i) == j.started {
             kill(pid, SIGCONT)
         }
-        j.state = .running; j.pausedAt = nil; j.frozen = [:]; j.stopped = false
+        j.state = .running; j.pausedAt = nil; j.stopped = false
         jobs[pid] = j
         if deciding { pausedChanged = true } else { savePaused() }
         log("\(mode == .watch ? "Would start" : "Started") \(j.name) — \(why)")
@@ -714,27 +724,52 @@ public final class Governor {
         let saved = savePaused()
         guard !pendingStops.isEmpty else { return }
         guard saved else {
-            for pid in pendingStops.keys { jobs[pid]?.state = .running; jobs[pid]?.pausedAt = nil; jobs[pid]?.frozen = [:] }
+            for pid in pendingStops.keys { jobs[pid]?.state = .running; jobs[pid]?.pausedAt = nil }
             log("Couldn't save the list of held jobs in \(stateDir.path), so \(pendingStops.count) held this round run instead")
-            pendingStops = [:]
+            pendingStops.removeAll()
             return
         }
         var gone = false
-        for (pid, pids) in pendingStops {
-            // Gone before it could be stopped: it's not waiting on anything, so stop counting it as held.
-            guard kill(pid, SIGSTOP) == 0 else { jobs[pid]?.state = .running; jobs[pid]?.frozen = [:]; gone = true; continue }
+        for (pid, why) in pendingStops {
+            // A fork can exec or acquire a child while the recovery file is saved.
+            guard let job = jobs[pid], stopNewborn(job) else {
+                jobs[pid]?.state = .running; jobs[pid]?.pausedAt = nil; gone = true
+                continue
+            }
             jobs[pid]?.stopped = true
-            for c in pids.dropFirst() { kill(c, SIGSTOP) }
+            recordHold(job, why: why)
         }
-        pendingStops = [:]
+        pendingStops.removeAll()
         if gone { savePaused() }
+    }
+
+    private func stopNewborn(_ job: Job) -> Bool {
+        let pid = job.pid
+        guard let info = Proc.bsdInfo(pid), info.pbi_uid == getuid(),
+              startTime(info) == job.started, Int32(info.pbi_ppid) == job.ppid,
+              FastPath.now() - job.started < 1,
+              let parent = Proc.bsdInfo(job.ppid), !isAgent(job.ppid, parent) else { return false }
+        cache[pid] = nil
+        let current = details(pid, info)
+        guard !current.agent, !current.isHelper, !current.isRunner else { return false }
+        // A shell can turn into its worker during the disk write. Let the next
+        // scan check the new executable against the same age and activity limits.
+        guard current.signature == job.signature, current.args == job.args, !current.path.isEmpty else {
+            execed.insert(pid)
+            jobs[pid]?.seen = false
+            return false
+        }
+        guard let usage = Proc.usage(pid), usage.ri_phys_footprint < Self.tinyBytes,
+              machToNanos(usage.ri_user_time + usage.ri_system_time) < 50_000_000,
+              !Proc.hasChildren(pid) else { return false }
+        return kill(pid, SIGSTOP) == 0
     }
 
     /// True once it's on disk. The folder is made again if it was deleted while running, then it tries once more.
     @discardableResult private func savePaused() -> Bool {
         // What is stopped, or about to be: written before the stop, so a watcher that dies at any moment strands nothing.
         let list = jobs.values.filter { $0.state == .paused && ($0.stopped || pendingStops[$0.pid] != nil) }
-            .flatMap { $0.frozen.map { [Double($0.key), $0.value] } }
+            .map { [Double($0.pid), $0.started] }
         guard let data = try? JSONEncoder().encode(list) else { return false }
         if (try? data.write(to: pausedFile, options: .atomic)) != nil { return true }
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
@@ -796,12 +831,15 @@ public final class Governor {
             return r
         }
 
-        // Jobs inside a `headroom run` batch were admitted before they started. Not ours to pause.
+        // A batch already admitted its own jobs. Plug-ins and their workers
+        // belong to the client until it disconnects.
         var runnerMemo = [Int32: Bool](minimumCapacity: info.count)
         func underRunner(_ pid: Int32, depth: Int = 0) -> Bool {
+            if !Self.isRealApp, pid == scope { return false }
             if let hit = runnerMemo[pid] { return hit }
             guard depth < 64, let i = info[pid], pid > 1 else { return false }
-            let r = details(pid, i).isRunner || underRunner(Int32(i.pbi_ppid), depth: depth + 1)
+            let d = details(pid, i)
+            let r = d.isRunner || d.isHelper || underRunner(Int32(i.pbi_ppid), depth: depth + 1)
             runnerMemo[pid] = r
             return r
         }
@@ -832,8 +870,15 @@ public final class Governor {
         func lite(_ pid: Int32, _ i: proc_bsdinfo) -> Lite {
             let d = details(pid, i), ppid = Int32(i.pbi_ppid), pgid = Int32(i.pbi_pgid)
             // The parent (tick() adds which burst). A disowned job has lost its parent, so the shell's group stands in.
-            let crowd: Int32? = ppid > 1 ? (isSession(ppid) ? nil : ppid) : pgid != pid && pgid > 1 ? -pgid : nil
-            let hatched = info[ppid].map { details(ppid, $0).signature != d.signature } ?? false
+            let protected = d.agent || (info[ppid].map { isAgent(ppid, $0) } ?? false)
+            let crowd: Int32? = protected ? nil : ppid > 1 ? ppid : pgid != pid && pgid > 1 ? -pgid : nil
+            // A shell running a one-liner usually replaces itself with its worker.
+            // Wait for that executable so the worker gets the admission decision.
+            let wrapper = ["sh", "bash", "zsh"].contains((d.path as NSString).lastPathComponent)
+                && (d.args.count <= 1 || d.args.dropFirst().first == "-c")
+            let hatched = !wrapper && !d.path.isEmpty && !d.args.isEmpty
+                && (info[ppid].map { details(ppid, $0).signature != d.signature } ?? false)
+            if !hatched, now.timeIntervalSince1970 - startTime(i) < 0.3 { execed.insert(pid) }
             return Lite(pid: pid, ppid: ppid, started: startTime(i), name: d.name, signature: d.signature, crowd: crowd, isAgent: d.agent,
                         hatched: hatched, args: d.args, folder: d.folder)
         }
@@ -865,7 +910,8 @@ public final class Governor {
         return result
     }
 
-    static let agentMarkers = ["/claude-code/", "@anthropic-ai/claude-code", "@openai/codex", "/codex", "gemini-cli", "cursor-agent", "opencode"]
+    static let agentMarkers = ["/claude-code/", "@anthropic-ai/claude-code", "@openai/codex", "/codex", "gemini-cli", "cursor-agent", "opencode",
+                               "/Antigravity.app/Contents/Resources/bin/language_server", "/.gemini/antigravity/bin/", "/antigravity-cli/"]
 
     private func isAgent(_ pid: Int32, _ i: proc_bsdinfo) -> Bool { details(pid, i).agent }
 
@@ -878,13 +924,15 @@ public final class Governor {
         var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let path = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
         let args = Proc.arguments(pid)
-        let cmd = ([path] + args.prefix(2)).joined(separator: " ")
-        let agent = Self.agentMarkers.contains { cmd.contains($0) } || (path as NSString).lastPathComponent == "claude"
+        let exe = (path as NSString).lastPathComponent
+        let agent = Classify.isAgent(path, args)
         let isApp = !agent && path.contains(".app/") && !Classify.devBundleMarkers.contains { path.contains($0) }
+        let folder = Proc.workingDirectory(pid)
         let value = Details(path: path, args: args, agent: agent, name: displayName(path, args), signature: Self.signature(path, args),
                             isApp: isApp, isProofJob: ([path] + args).contains { $0.contains("/headroom-proof.") },
-                            isRunner: (path as NSString).lastPathComponent == "headroom" && args.dropFirst().first == "run",
-                            folder: Proc.workingDirectory(pid))
+                            isRunner: exe == "headroom" && args.dropFirst().first == "run",
+                            isHelper: folder?.hasPrefix(CodexHelper.cache) == true || args.prefix(2).contains { $0.contains("/mcp/") },
+                            folder: folder)
         if cache.count > 5000 { cache.removeAll() }
         // A path that couldn't be read while the process was starting (mid-exec) is asked again, not kept as "". One
         // that can never be read (some processes refuse) is kept, or it would be read again on every look.

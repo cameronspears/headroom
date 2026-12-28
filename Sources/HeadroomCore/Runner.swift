@@ -24,13 +24,12 @@ public final class Runner {
         var concurrencySum = 0, samples = 0, sampledAt = Date()
         /// When it was told to stop for taking too long. It gets 5 seconds to tidy up, then it's killed.
         var stoppedAt: Date?
-        var limit: Double?
     }
 
     let commands: [String]
     let signatures: [String]
     let maxParallel: Int?
-    /// Seconds a job may run before it's stopped. Nil: 3 times what this kind of job usually takes, if known.
+    /// Only an explicit time limit may interrupt an active job.
     let timeout: Double?
     /// A file each job must write. A job that exits 0 without touching it didn't do its work: a retry that never
     /// started once left a 2-hour-old results file that looked like a fresh success.
@@ -170,7 +169,7 @@ public final class Runner {
         let sig = mainSignature
         let n = commands.count
         let limitNote = timeout.map { " Each may run \(Runner.duration($0)) before it's stopped." }
-            ?? (limit(sig) == nil ? " No time limit yet: add --timeout <seconds> if it could hang." : "")
+            ?? ""
         if Governor.anonymousPython(sig) {
             return "\(n) job\(n == 1 ? "" : "s") (\(sig)). Running one at a time because the script can change." + limitNote
         }
@@ -203,10 +202,7 @@ public final class Runner {
             MemorySpike.observe(fastest.growthPerSec, job: fastest.signature,
                                 room: Governor.plannable(status) - Int64(reserve), now: now)
         }
-        // A batch with nothing running still starts one (only one): swapping caused by other apps can go on for minutes,
-        // and the brake, renewed on every look, stopped the batch for all of it. The watcher lets a lone copy go the same way.
         let braking = now <= brakeUntil
-        guard !braking || running.isEmpty else { return false }
 
         // Memory that appeared because macOS compressed or swapped other apps isn't free: using it pushes
         // the cost onto them. Count what was squeezed since this wave began or a minute ago, whichever is later
@@ -234,13 +230,27 @@ public final class Runner {
         let session = getsid(0)
         var learning = running.values.contains { $0.measuring } ||
             others.contains { $0.measuring != nil && $0.measuring != session }
-        let free = Int64(status.availableBytes) - other
         var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
             - other - Int64(expectedGrowth())
         let spike = MemorySpike.active(at: Date())
-        while let idx = pending.first {
+        func probe(_ i: Int) -> Bool {
+            let sig = signatures[i]
+            guard Governor.isProbe(sig), (profiles.peak(sig) ?? 0) < Governor.tinyBytes else { return false }
+            // A check followed by an unknown script isn't just a check.
+            return Self.programs(commands[i]).allSatisfy(Governor.isProbe)
+        }
+        while let first = pending.first {
+            if let cap = maxParallel, running.count >= cap { break }
+            // A short check can pass a blocked job in a parallel batch. Keep
+            // the order of explicitly serial batches and the original wait.
+            var idx = first
+            if maxParallel != 1, !probe(first),
+               waiting != nil || braking || spike || room < Int64(profiles.peak(signatures[first]) ?? 0),
+               let check = pending.first(where: probe) { idx = check }
             let sig = signatures[idx]
-            if spike && !Governor.isCheck(sig) {
+            let quick = probe(idx)
+            if braking && !running.isEmpty && !quick { break }
+            if spike && !quick {
                 if !running.isEmpty { break }
                 // Count from this job's first wait, even in a long-running batch.
                 if waiting == nil { waiting = .spike(now) }
@@ -248,38 +258,37 @@ public final class Runner {
             }
             let same = running.values.filter { $0.signature == sig }
             if same.count >= target(sig, same: same) { break }
-            if let cap = maxParallel, running.count >= cap { break }
             let need: Int64
             let measuring: Bool
             if Governor.anonymousPython(sig) {
                 measuring = inlinePeaks[commands[idx]] == nil
-                let safe = !braking && !spike && status.pressure == .normal && free >= Governor.bigBytes
-                let peak = max(inlinePeaks[commands[idx]] ?? 0, safe ? 0 : profiles.peak(sig) ?? 0)
+                let peak = inlinePeaks[commands[idx]] ?? 0
                 need = max(Governor.unknownCost, Int64(peak))
             } else if let p = profiles.peak(sig) {
                 measuring = false
                 need = Int64(p)
             } else {
-                measuring = !Governor.isCheck(sig)
-                need = Governor.unknownCost
+                measuring = !quick
+                need = quick ? 16 << 20 : Governor.unknownCost
             }
             if measuring && learning { break }
-            // A lone job runs even without room, so the batch always moves. Not one known to need 1 GB or more than is
-            // really free (another batch's Blender, apps): it waits, at most 10 minutes, so nothing waits forever.
-            if !running.isEmpty && need > room { break }
-            if running.isEmpty && need >= Governor.bigBytes && need > free {
+            if !quick && !running.isEmpty && need > room { break }
+            if !measuring && Governor.needsRoom(need, room: room, pressure: status.pressure, braking: braking) {
+                if !running.isEmpty { break }
                 if case let .memory(since) = waiting {
                     if now.timeIntervalSince(since) < 600 { break }
                 } else {
                     waiting = .memory(now)
-                    say("Waiting for room: \(sig) needs about \(formatBytes(UInt64(need))), \(formatBytes(UInt64(max(0, free)))) is free.")
+                    say("Waiting for room. \(sig) needs about \(formatBytes(UInt64(need))).")
                     break
                 }
             }
-            waiting = nil
-            guard launch(idx, reserved: UInt64(need), measuring: measuring) else { pending.removeFirst(); failed += 1; continue }
+            if idx == first {
+                waiting = nil
+                pending.removeFirst()
+            } else { pending.removeAll { $0 == idx } }
+            guard launch(idx, reserved: UInt64(need), measuring: measuring) else { failed += 1; continue }
             if measuring { learning = true }
-            pending.removeFirst()
             room -= need
             started = true
             if braking { break }
@@ -365,7 +374,7 @@ public final class Runner {
             return false
         }
         running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: start, reserved: reserved,
-                           measuring: measuring, previousOutput: previous, limit: limit(signatures[idx]))
+                           measuring: measuring, previousOutput: previous)
         // Wake the loop the moment it exits. If it already has, the next look reaps it anyway.
         var exit = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: NOTE_EXIT, data: 0, udata: nil)
         _ = kevent(kq, &exit, 1, nil, 0, nil)
@@ -397,19 +406,12 @@ public final class Runner {
         return file.seconds < Int(job.started.timeIntervalSince1970) - 1 ? "the file predates the job" : nil
     }
 
-    /// How long a job of this kind may run: --timeout, else 3 times its usual time and at least 2 minutes. Nil when
-    /// nothing is known: a first run can't be judged, and a render that really takes an hour mustn't be killed at 10 minutes.
-    func limit(_ sig: String) -> Double? {
-        // "job" is every command Headroom can't name, mixed together: its usual time says nothing about this one.
-        timeout ?? (sig == "job" || Governor.anonymousPython(sig) ? nil : profiles.seconds(sig).map { max(120, $0 * 3) })
-    }
-
     /// Stops jobs that run far past their limit, with everything they started: SIGTERM, then SIGKILL 5 seconds later.
     /// A benchmark once hung for 29 minutes (it takes 5) while the agent waited on it with nothing to tell it why.
     private func watchdog() {
+        guard let limit = timeout else { return }
         let now = Date()
         for (pid, job) in running {
-            guard let limit = job.limit else { continue }
             if let at = job.stoppedAt {
                 if now.timeIntervalSince(at) > 5 { kill(-pid, SIGKILL) }
             } else if now.timeIntervalSince(job.started) > limit {
@@ -438,7 +440,7 @@ public final class Runner {
             let cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
                 + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
             let logPath = logDir.appendingPathComponent("job-\(job.index + 1).log").path
-            if let limit = job.limit, job.stoppedAt != nil {
+            if let limit = timeout, job.stoppedAt != nil {
                 // The shell may go while what it started lives on: a program that ignores the stop signal outlived it
                 // in testing. Its group is still there, so finish it.
                 kill(-pid, SIGKILL)
@@ -580,7 +582,7 @@ public final class Runner {
         let files = (try? FileManager.default.contentsOfDirectory(at: batchDir, includingPropertiesForKeys: nil)) ?? []
         return files.compactMap { url in
             guard let s = try? JSONDecoder().decode(Status.self, from: Data(contentsOf: url)) else { return nil }
-            guard kill(s.pid, 0) == 0, Date().timeIntervalSince(s.updated) < 10 else {
+            guard s.pid > 1, (kill(s.pid, 0) == 0 || errno == EPERM), Date().timeIntervalSince(s.updated) < 10 else {
                 try? FileManager.default.removeItem(at: url); return nil
             }
             return s

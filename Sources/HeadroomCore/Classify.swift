@@ -2,6 +2,17 @@ import Foundation
 
 /// Turns raw processes into things a person recognises. All the "what is this?" knowledge lives here.
 enum Classify {
+    static func isAgent(_ path: String, _ args: [String]) -> Bool {
+        let exe = (path as NSString).lastPathComponent
+        if ["claude", "agy", "codex", "cursor-agent", "opencode"].contains(exe) { return true }
+        let cmd = ([path] + args.prefix(2)).joined(separator: " ")
+        return Governor.agentMarkers.contains { cmd.contains($0) }
+    }
+
+    static func isCodex(_ path: String) -> Bool {
+        (path as NSString).lastPathComponent == "codex"
+    }
+
     static let home = NSHomeDirectory()
 
     /// Browsers and tools that live inside .app bundles but are really dev helpers, not apps you opened.
@@ -85,8 +96,11 @@ enum Classify {
             // The idle clock starts at the latest of: the status change, this process starting, and the last
             // write to its transcript or its subagents' (background agents keep writing while it says "idle").
             var idle = d["status"] as? String == "idle" ? (d["statusUpdatedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } : nil
-            if let since = idle {
-                idle = max(since, p.started, lastWrite(cwd: d["cwd"] as? String, id: d["sessionId"] as? String) ?? .distantPast)
+            if let since = idle, p.name == "claude",
+               let last = lastWrite(cwd: d["cwd"] as? String, id: d["sessionId"] as? String) {
+                idle = max(since, p.started, last)
+            } else {
+                idle = nil
             }
             // Only the Claude app reopens a closed chat by itself when you click it or send to it.
             // A chat in a terminal would just be gone.
@@ -130,6 +144,8 @@ enum Classify {
         if ["zsh", "bash", "sh", "fish", "login"].contains(name) { return "Shell" }
         let cmd = ([path] + args).joined(separator: " ").lowercased()
         let rules: [(String, String)] = [
+            ("/antigravity.app/contents/resources/bin/language_server", "Antigravity session"),
+            ("/.gemini/antigravity/bin/", "Antigravity session"),
             ("/claude-code", "Claude Code session"),
             ("next dev", "Next.js dev server"), ("next-server", "Next.js dev server"), ("next/dist", "Next.js"),
             ("vitest", "Test runner (Vitest)"), ("vite", "Vite dev server"), ("astro dev", "Astro dev server"), ("expo start", "Expo"),

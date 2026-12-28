@@ -37,6 +37,10 @@ public struct Group: Codable, Identifiable {
     public let path: String?
     public let members: [Member]
     public var bytes: UInt64 { members.reduce(0) { $0 + $1.proc.footprint } }
+    public var helperCount: String? {
+        guard id.hasPrefix(CodexHelper.prefix) else { return nil }
+        return members.count == 1 ? "1 Codex helper" : "\(members.count) Codex helpers"
+    }
 }
 
 /// Something still running that nobody is using: its parent is gone, or its folder is.
@@ -48,6 +52,7 @@ public struct Leftover: Codable, Identifiable {
     public let procs: [Proc]
     public var id: Int32 { root.id }
     public var bytes: UInt64 { procs.reduce(0) { $0 + $1.footprint } }
+    public var isCodexHelper: Bool { CodexHelper.plugin(root.proc) != nil }
 }
 
 public struct Report: Codable {
@@ -61,6 +66,11 @@ public struct Report: Codable {
     static func gone(_ path: String) -> Bool {
         var st = stat()
         return stat(path, &st) != 0 && errno == ENOENT
+    }
+
+    // Desktop shares one Codex service across chats. Count its memory only once.
+    public var codexBytes: UInt64 {
+        groups.first { $0.id == "a:codex-service" }?.bytes ?? 0
     }
 
     public static func take() -> Report {
@@ -105,7 +115,11 @@ public struct Report: Codable {
             let member = Member(proc: p, label: Classify.label(p), session: chat.flatMap { chats[$0]?.name })
             if let c = chat { perSession[c, default: (0, 0)].0 += p.footprint; perSession[c]!.1 += 1 }
             let key: String, kind: Group.Kind, title: String, path: String?
-            if let root = project(p) {
+            if Classify.isCodex(p.path) {
+                (key, kind, title, path) = ("a:codex-service", .app, "Codex service", nil)
+            } else if let slug = CodexHelper.plugin(p) {
+                (key, kind, title, path) = (CodexHelper.prefix + slug, .app, CodexHelper.title(slug), nil)
+            } else if let root = project(p) {
                 (key, kind, title, path) = ("p:" + root, .project, Classify.projectName(root), root)
             } else if let app = Classify.appName(p) {
                 (key, kind, title, path) = ("a:" + app, .app, app, nil)
@@ -130,13 +144,26 @@ public struct Report: Codable {
         var found: [Leftover] = []
         for p in procs where !Classify.isAppBundled(p) && Classify.isDevRuntime(p) {
             let reason: String
-            if let cwd = p.cwd, cwd != "/", Self.gone(cwd) {
+            if CodexHelper.isServer(p) {
+                guard children[p.pid] == nil, CodexHelper.detached(p) else { continue }
+                reason = "Codex closed both connections"
+            } else if let cwd = p.cwd, cwd != "/", Self.gone(cwd) {
                 reason = "Its folder was deleted"
             } else if p.ppid == 1, !p.isLaunchdService {
                 reason = "Whatever started it has closed"
             } else { continue }
-            found.append(Leftover(root: Member(proc: p, label: Classify.label(p)), reason: reason,
-                                  project: project(p).map(Classify.projectName), procs: Self.tree(p, children)))
+            let tree = Self.tree(p, children)
+            guard !tree.contains(where: { Classify.isAgent($0.path, $0.args) || ($0.pid != p.pid && CodexHelper.isServer($0)) }) else { continue }
+            var ancestor = byPid[p.ppid], depth = 0
+            while let parent = ancestor, depth < Self.maxDepth {
+                if Classify.isAgent(parent.path, parent.args) || CodexHelper.isServer(parent) { break }
+                ancestor = byPid[parent.ppid]
+                depth += 1
+            }
+            guard ancestor == nil else { continue }
+            let label = CodexHelper.plugin(p).map(CodexHelper.title) ?? Classify.label(p)
+            found.append(Leftover(root: Member(proc: p, label: label), reason: reason,
+                                  project: project(p).map(Classify.projectName), procs: tree))
         }
         // Keep only the top of each leftover tree.
         let leftoverPids = Set(found.map(\.root.proc.pid))
@@ -179,13 +206,17 @@ public struct Report: Codable {
 public func closeFinishedChats(log: (String) -> Void = Governor.appendLog) -> (chats: [SessionUse], freed: UInt64) {
     let done = Report.take().sessions.filter { $0.shouldClose() }
     guard !done.isEmpty else { return ([], 0) }
-    // SIGINT: an idle Claude exits with code 0, so the Claude app sees a normal end. SIGTERM (exit 143)
-    // made the app log the chat as a failed query. Anything still alive after 5 s gets the usual stop.
-    for c in done { kill(c.proc.pid, SIGINT) }
+    // A new turn can arrive after the first scan. Recheck each session, and
+    // never escalate to a forced stop if the app doesn't close it.
+    let requested = done.filter { c in
+        guard let fresh = Report.take().sessions.first(where: { $0.id == c.id }),
+              fresh.proc.started == c.proc.started, fresh.shouldClose(), !Proc.hasChildren(c.id),
+              c.proc.stillAlive else { return false }
+        return kill(c.id, SIGINT) == 0
+    }
     let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline, done.contains(where: \.proc.stillAlive) { usleep(100_000) }
-    _ = stop(done.map(\.proc).filter(\.stillAlive))
-    let closed = done.filter { !$0.proc.stillAlive }
+    while Date() < deadline, requested.contains(where: \.proc.stillAlive) { usleep(100_000) }
+    let closed = requested.filter { !$0.proc.stillAlive }
     let freed = closed.reduce(0) { $0 + $1.bytes }
     for c in closed {
         let idle = Int(Date().timeIntervalSince(c.finishedSince!) / 60)
@@ -197,13 +228,34 @@ public func closeFinishedChats(log: (String) -> Void = Governor.appendLog) -> (c
 /// Stops processes politely, then firmly. Children go first so nothing respawns.
 /// Returns the memory that was held by processes that are now gone.
 public func stop(_ procs: [Proc], grace: TimeInterval = 3) -> UInt64 {
-    let live = procs.filter(\.stillAlive)
-    for p in live.reversed() { kill(p.pid, SIGTERM) }
+    guard !procs.isEmpty else { return 0 }
+    let current = Proc.snapshot()
+    let byPID = Dictionary(uniqueKeysWithValues: current.map { ($0.pid, $0) })
+    let children = Dictionary(grouping: current, by: \.ppid)
+    let ids = Set(procs.map(\.pid))
+    var live: [Proc] = []
+    for old in procs {
+        guard let p = byPID[old.pid], p.started == old.started, p.path == old.path,
+              p.ppid == old.ppid, !Classify.isAgent(p.path, p.args),
+              children[p.pid]?.allSatisfy({ ids.contains($0.pid) }) ?? true,
+              !CodexHelper.isServer(old) || CodexHelper.detached(p) else { return 0 }
+        live.append(p)
+    }
+    live = live.reversed().filter { p in
+        guard !CodexHelper.isServer(p) || CodexHelper.detached(p) else { return false }
+        return p.stillAlive && kill(p.pid, SIGTERM) == 0
+    }
     let deadline = Date().addingTimeInterval(grace)
     while Date() < deadline, live.contains(where: \.stillAlive) { usleep(100_000) }
-    for p in live where p.stillAlive { kill(p.pid, SIGKILL) }
+    for p in live where !CodexHelper.isServer(p) && !Proc.hasChildren(p.pid) && p.stillAlive { kill(p.pid, SIGKILL) }
     usleep(200_000)
-    return live.filter { !$0.stillAlive }.reduce(0) { $0 + $1.footprint }
+    // Count only confirmed exits. A missing or unreadable process snapshot
+    // alone isn't evidence of a saving. Never log commands, chats or paths.
+    let gone = live.filter { kill($0.pid, 0) != 0 && errno == ESRCH }
+    for p in gone where CodexHelper.plugin(p) != nil {
+        Measure.append("helper-exits.jsonl", ["bytes": p.footprint])
+    }
+    return gone.reduce(0) { $0 + $1.footprint }
 }
 
 public func formatBytes(_ b: UInt64) -> String {

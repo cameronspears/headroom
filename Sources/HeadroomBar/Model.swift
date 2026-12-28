@@ -114,8 +114,8 @@ final class Model {
         governor.onBirth { [weak self] in MainActor.assumeIsolated { self?.govern() } }
         Self.every(0.1) { [weak self] in self?.govern() }
         // Never leave a job frozen: let everything go on quit, logout, or kill.
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { governor.resumeAll(reason: "Headroom quit") }
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.governor?.resumeAll(reason: "Headroom quit") }
         }
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
@@ -209,13 +209,19 @@ final class Model {
             else { next[p.pid] = (p.cpuNanos, now, p.started) }
         }
         idleSince = next
+        // A client that has closed both pipes cannot reconnect. Give the
+        // helper the same quiet period as other leftovers to finish writes.
+        if autopilot, governor != nil, enforcing {
+            let helpers = idleLeftovers.filter(\.isCodexHelper)
+            if !helpers.isEmpty { stop(helpers, announce: "Headroom closed") }
+        }
     }
 
     /// Leftovers safe to stop unasked: idle for 10 minutes, and nothing alive started them. One whose folder was
     /// deleted while the program that started it still runs (a terminal, an editor) is listed, but left for you to stop.
     private var idleLeftovers: [Leftover] {
         report.leftovers.filter { l in
-            l.root.proc.ppid == 1 && !l.root.proc.isLaunchdService
+            l.root.proc.ppid == 1 && !l.root.proc.isLaunchdService && !isStopping(l.procs)
                 && (idleSince[l.id].map { Date().timeIntervalSince($0.at) >= 600 } ?? false)
         }
     }

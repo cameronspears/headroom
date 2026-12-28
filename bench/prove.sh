@@ -2,7 +2,7 @@
 # Empirical proof that Headroom does what the README says: one pass/fail check per claim.
 #
 # Runs in a private state folder (HEADROOM_STATE_DIR), so it never touches what Headroom has learned
-# about your real work, and never conflicts with the Headroom app. Test sizes come from how much
+# about your real work, and never conflicts with the Headroom app. Sizes depend on how much
 # memory is free when it starts, so the checks mean the same thing on a busy or a quiet Mac.
 # Swap is scored per job (pages each job had to read back from disk), so other apps' swapping
 # can't make Headroom look better or worse than it is.
@@ -12,13 +12,13 @@
 # It refuses to start on a busy Mac, and a watchdog stops everything if 1 GB gets written to swap.
 #
 # Usage: KEEP=1 bench/prove.sh 6   Keeps the watcher logs and state folder afterwards, to see why a check failed.
-#        bench/prove.sh            All checks. About 20 minutes, and it works your Mac hard while it runs.
+#        bench/prove.sh            runs all checks in about 20 minutes and works your Mac hard.
 #        bench/prove.sh 6 8        Only the sections named (1 = memory checks 1-3, 4, 5, 6 = crowd checks 6a-6f and 7, 8).
 #                                  Section 6 takes about 2 minutes and is safe on a busy Mac.
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-H=$ROOT/.build/release/headroom
+H=${HEADROOM_BINARY:-$ROOT/.build/release/headroom}
 [ -x "$H" ] && [ -x bench/hogjob ] && [ -x bench/cpujob ] || {
     echo "Build first: swift build -c release && swiftc -O bench/hogjob.swift -o bench/hogjob && swiftc -O bench/cpujob.swift -o bench/cpujob"; exit 2; }
 
@@ -99,8 +99,7 @@ if { want 1 || want 4 || want 5; } && { [ "$PRESSURE" != normal ] || [ "$KFREE" 
 fi
 # The most any test may ask for at once, even if Headroom did nothing: 60% of what macOS can free.
 SAFE=$(( KFREE * 6 / 10 ))
-# What Headroom itself would plan into (same rule as Governor.plannable). Tests must ask for more than
-# this, or there'd be nothing for Headroom to hold back.
+# Ask for more than Governor.plannable allows so the watcher needs to hold some jobs.
 PLAN=$(( FREE * 8 / 10 - RESERVE ))
 S=$(( SAFE / 8 )); [ $S -gt 1500 ] && S=1500
 
@@ -239,7 +238,7 @@ fi
 if want 6; then
 echo "6. Crowds: many copies started at once"
 # Every check here gives the watcher a pretend memory limit (HEADROOM_TEST_BUDGET_MB) and uses copies a
-# few MB each, so it proves the same decisions a real 48-agent swarm gets without filling real memory.
+# few MB each, so it exercises the watcher without filling real memory.
 # Even if Headroom did nothing at all, a whole crowd stays under 40% of what's truly free.
 # A crowd waits for its watcher to say it's ready (up to 15 s), then a moment more. A fixed 1 s head start
 # wasn't enough on a busy Mac: the watcher first saw copies already over 1 s old, which by design it never holds.
@@ -289,23 +288,28 @@ AG=$(python3 -c "print(round($EACH * 0.6 / 1024, 4))"); TL=$(python3 -c "print(r
 BUDGET=$(( EACH * 5 ))                        # room for about 4 copies, with the 20% margin Headroom adds
 echo "Crowds of $N, about $EACH MB per copy, so $(( EACH * N )) MB if all ran at once. Pretend limit: $BUDGET MB."
 
-# 6a. The swarm from the field: 24 agents start at once; each loads for a second, runs a compiler-like tool,
-# then waits a moment. They must all finish, together never exceed the limit, and agents are only ever held
-# at birth, never frozen mid-task.
-t0=$(now); "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL" > /dev/null; ONE=$(python3 -c "print($(now) - $t0)")
+# Even a crowd of live agents and their direct tools must keep running.
+P=$(start_crowd agents 4 "$T/agents/claude" 0.001 1 -- "$T/tool" 0.001 1); G=$(govern 1 agents --scope $P)
+mon=$(watch_stops "$T/agents/claude" "$T/sa")
+wait_for $P; kill $mon $G 2>/dev/null; read maxp _ _ < "$T/sa"
+[ "$maxp" -eq 0 ] && [ "$(finished agents)" -eq 8 ] && ! grep -Eq 'Holding (claude|tool) ' "$T/gov-agents.log" \
+    && pass "All 4 agents and 4 direct tools finished without a hold" || fail "An agent or its tool stalled"
+
+# 6a. Keep the same memory test with schedulable workers, each of which starts a child.
+cp "$T/proofjob" "$T/worker"
+t0=$(now); "$T/worker" "$AG" 2 1 -- "$T/tool" "$TL" > /dev/null; ONE=$(python3 -c "print($(now) - $t0)")
 rss=$(sample_rss "$T/" "$T/rss6a")
-P=$(start_crowd 6a $N "$T/agents/claude" "$AG" 2 1 -- "$T/tool" "$TL"); G=$(govern $BUDGET 6a --scope $P)
-mon=$(watch_stops "$T/agents/claude" "$T/s6a"); t0=$(now)
+P=$(start_crowd 6a $N "$T/worker" "$AG" 2 1 -- "$T/tool" "$TL"); G=$(govern $BUDGET 6a --scope $P)
+mon=$(watch_stops "$T/worker" "$T/s6a"); t0=$(now)
 wait_for $P; secs=$(python3 -c "print(round($(now) - $(cat "$T/start-6a"), 1))"); kill $mon $rss $G 2>/dev/null
 read maxp longest at_stop < "$T/s6a"; peak=$(cat "$T/rss6a"); done_n=$(finished 6a)
-midtask=$(grep -c "Paused claude" "$T/gov-6a.log"); allow=$(( BUDGET + EACH * 13 / 10 ))
+midtask=$(grep -c "Paused worker" "$T/gov-6a.log"); allow=$(( BUDGET + EACH * 13 / 10 ))
 ideal=$(python3 -c "import math; print(round(math.ceil($N / max(1, $BUDGET // ($EACH * 6 // 5))) * $ONE, 1))")
-detail="$done_n/$(( N * 2 )) agent+tool runs finished in ${secs}s (one alone takes $(python3 -c "print(round($ONE, 1))")s; perfect packing would take about ${ideal}s). Combined memory peaked at $peak MB, allowed $allow MB (limit plus one copy). Up to $maxp waited at once; biggest when held: $at_stop MB of $EACH; frozen mid-task: $midtask"
+detail="$done_n/$(( N * 2 )) worker and tool runs finished in ${secs}s. One takes $(python3 -c "print(round($ONE, 1))")s. Ideal time is ${ideal}s. Peak $peak MB, allowed $allow MB. Up to $maxp waited. Largest held worker used $at_stop MB of $EACH. Paused mid-task $midtask times."
 if [ "$done_n" -eq $(( N * 2 )) ] && [ "$peak" -le "$allow" ] && [ "$maxp" -gt 0 ] && [ "$midtask" -eq 0 ] && [ "$at_stop" -le $(( EACH / 3 + 2 )) ]; then
     pass "6a swarm: $detail"; else fail "6a swarm: $detail"; sed 's/^/      /' "$T/gov-6a.log" | head -15; fi
 
-# 6b. A crowd of shells, each starting the real work (how xargs -P and parallel scripts look). The cost of a
-# copy is its whole tree, so holding the shell holds the work.
+# 6b. Each shell starts a worker, as in xargs -P or a parallel script.
 MB6=$(python3 -c "print(round($EACH / 1024, 4))")
 rss=$(sample_rss "$T/proofjob" "$T/rss6b")
 P=$(start_crowd 6b 16 sh -c "$T/proofjob $MB6 1 0.3"); G=$(govern $BUDGET 6b --scope $P)
@@ -365,8 +369,9 @@ echo "8. Hook, and what headroom run says when a job can't run or hangs"
 cd "$T" && out=$(echo 'no-such-tool-xyz 1' | "$H" run 2>&1); cd "$ROOT"
 echo "$out" | grep -q "didn't start: command not found" \
     && pass "8b missing command: said so plainly instead of only 'exit 127'" || fail "8b missing command: $(echo "$out" | grep -a '\[1/1\]' | tail -1)"
-t0=$(now); cd "$T" && out=$("$H" run --timeout 2 -- "sh -c 'trap \"\" TERM; sleep 9876'" 2>&1); cd "$ROOT"; took=$(python3 -c "print(round($(now) - $t0))")
-left=$(pgrep -f "sleep 9876" | wc -l | tr -d ' '); pkill -f "sleep 9876"
+ln -s /bin/sleep "$T/timeout-child"
+t0=$(now); cd "$T" && out=$("$H" run --timeout 2 -- "sh -c 'trap \"\" TERM; $T/timeout-child 25'" 2>&1); cd "$ROOT"; took=$(python3 -c "print(round($(now) - $t0))")
+left=$(pgrep -f "$T/timeout-child 25" | wc -l | tr -d ' ')
 echo "$out" | grep -q "stopped after" && [ "$left" = 0 ] && [ "$took" -lt 15 ] \
     && pass "8c hang: stopped ${took}s in, past its 2s limit, though it ignored the polite stop; nothing left running" \
     || fail "8c hang: took ${took}s, $left left running"
@@ -383,7 +388,8 @@ echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 fai
     exit 0
 ) && pass "8e each job writes its own result" || fail "8e missing or shared result"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
-rm -f "$T/hook-warned"
+# Test command warnings separately from the Mac's current pressure alert.
+touch "$T/hook-warned"
 python3 - "$T" <<'PY'
 import json, os, sys
 p = os.path.join(sys.argv[1], "profiles.json")
