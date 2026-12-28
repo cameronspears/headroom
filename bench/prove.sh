@@ -256,6 +256,37 @@ govern() { # $1 = budget MB, $2 = log name, rest = govern options
 # Gives up after 5 minutes, so a copy left frozen fails its check instead of hanging the whole run.
 wait_for() { local n=0; while kill -0 "$1" 2>/dev/null && [ $n -lt 1500 ]; do sleep 0.2; n=$((n + 1)); done; }
 finished() { grep -c "job done" "$T/done-$1" 2>/dev/null || echo 0; }
+# A worker's resident size includes shared pages. Keep that total for comparison,
+# but check the budget against the physical footprint macOS charges to each process.
+sample_crowd() {
+    echo "0 0" > "$2"
+    python3 - "$1" "$2" <<'PY' > /dev/null 2>&1 &
+import ctypes as c, os, subprocess, sys, time
+prefix, out = sys.argv[1:]
+usage = c.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage
+usage.argtypes = (c.c_int, c.c_int, c.c_void_p)
+# Darwin sys/resource.h, rusage_info_v0: UUID, seven counters, footprint, two times.
+class Usage(c.Structure):
+    _fields_ = [("uuid", c.c_uint8 * 16), ("counters", c.c_uint64 * 7),
+                ("footprint", c.c_uint64), ("times", c.c_uint64 * 2)]
+info = Usage()
+peak = resident = 0
+while True:
+    total = rss = 0
+    for line in subprocess.check_output(["ps", "-axo", "pid=,rss=,comm="], text=True).splitlines():
+        row = line.split(None, 2)
+        if len(row) != 3 or not row[2].startswith(prefix): continue
+        rss += int(row[1])
+        if usage(int(row[0]), 0, c.byref(info)) == 0:
+            total += info.footprint
+    peak, resident = max(peak, total), max(resident, rss)
+    with open(out + ".tmp", "w") as f:
+        print(peak, resident >> 10, file=f)
+    os.replace(out + ".tmp", out)
+    time.sleep(0.1)
+PY
+    echo $! >> "$T/samplers"; echo $!
+}
 # Watches processes whose path contains $1: most stopped at once, longest any stayed stopped (s), and the
 # biggest any was (MB) at the moment it was first seen stopped: near zero means it was held at birth.
 watch_stops() {
@@ -298,25 +329,25 @@ wait_for $P; kill $mon $G 2>/dev/null; read maxp _ _ < "$T/sa"
 # 6a. Keep the same memory test with schedulable workers, each of which starts a child.
 cp "$T/proofjob" "$T/worker"
 t0=$(now); "$T/worker" "$AG" 2 1 -- "$T/tool" "$TL" > /dev/null; ONE=$(python3 -c "print($(now) - $t0)")
-rss=$(sample_rss "$T/" "$T/rss6a")
+rss=$(sample_crowd "$T/" "$T/rss6a")
 P=$(start_crowd 6a $N "$T/worker" "$AG" 2 1 -- "$T/tool" "$TL"); G=$(govern $BUDGET 6a --scope $P)
 mon=$(watch_stops "$T/worker" "$T/s6a"); t0=$(now)
 wait_for $P; secs=$(python3 -c "print(round($(now) - $(cat "$T/start-6a"), 1))"); kill $mon $rss $G 2>/dev/null
-read maxp longest at_stop < "$T/s6a"; peak=$(cat "$T/rss6a"); done_n=$(finished 6a)
+read maxp longest at_stop < "$T/s6a"; read peak resident < "$T/rss6a"; done_n=$(finished 6a)
 midtask=$(grep -c "Paused worker" "$T/gov-6a.log"); allow=$(( BUDGET + EACH * 13 / 10 ))
 ideal=$(python3 -c "import math; print(round(math.ceil($N / max(1, $BUDGET // ($EACH * 6 // 5))) * $ONE, 1))")
-detail="$done_n/$(( N * 2 )) worker and tool runs finished in ${secs}s. One takes $(python3 -c "print(round($ONE, 1))")s. Ideal time is ${ideal}s. Peak $peak MB, allowed $allow MB. Up to $maxp waited. Largest held worker used $at_stop MB of $EACH. Paused mid-task $midtask times."
-if [ "$done_n" -eq $(( N * 2 )) ] && [ "$peak" -le "$allow" ] && [ "$maxp" -gt 0 ] && [ "$midtask" -eq 0 ] && [ "$at_stop" -le $(( EACH / 3 + 2 )) ]; then
+detail="$done_n/$(( N * 2 )) worker and tool runs finished in ${secs}s. One takes $(python3 -c "print(round($ONE, 1))")s. Ideal time is ${ideal}s. Peak $((peak >> 20)) MiB, allowed $allow MiB. Summed resident peak $resident MiB. Up to $maxp waited. Largest held worker used $at_stop MB of $EACH. Paused mid-task $midtask times."
+if [ "$done_n" -eq $(( N * 2 )) ] && [ "$peak" -gt 0 ] && [ "$peak" -le $((allow << 20)) ] && [ "$maxp" -gt 0 ] && [ "$midtask" -eq 0 ] && [ "$at_stop" -le $(( EACH / 3 + 2 )) ]; then
     pass "6a swarm: $detail"; else fail "6a swarm: $detail"; sed 's/^/      /' "$T/gov-6a.log" | head -15; fi
 
 # 6b. Each shell starts a worker, as in xargs -P or a parallel script.
 MB6=$(python3 -c "print(round($EACH / 1024, 4))")
-rss=$(sample_rss "$T/proofjob" "$T/rss6b")
+rss=$(sample_crowd "$T/proofjob" "$T/rss6b")
 P=$(start_crowd 6b 16 sh -c "$T/proofjob $MB6 1 0.3"); G=$(govern $BUDGET 6b --scope $P)
-wait_for $P; kill $rss $G 2>/dev/null; peak=$(cat "$T/rss6b"); done_n=$(finished 6b); allow=$(( BUDGET + EACH * 13 / 10 ))
-[ "$done_n" -eq 16 ] && [ "$peak" -le "$allow" ] \
-    && pass "6b nested: 16/16 shells finished; their programs peaked at $peak MB together, allowed $allow MB" \
-    || fail "6b nested: $done_n/16 finished; their programs peaked at $peak MB together, allowed $allow MB"
+wait_for $P; kill $rss $G 2>/dev/null; read peak resident < "$T/rss6b"; done_n=$(finished 6b); allow=$(( BUDGET + EACH * 13 / 10 ))
+detail="$done_n/16 shells finished. Peak $((peak >> 20)) MiB, allowed $allow MiB. Summed resident peak $resident MiB."
+[ "$done_n" -eq 16 ] && [ "$peak" -gt 0 ] && [ "$peak" -le $((allow << 20)) ] \
+    && pass "6b nested: $detail" || fail "6b nested: $detail"
 
 # 6c. A crowd of tiny jobs on a Mac with room barely notices Headroom.
 t0=$(now); P=$(start_crowd 6c-free $N "$T/smalljob" 0.001 0.5); wait_for $P; free_t=$(python3 -c "print(round($(now) - $(cat "$T/start-6c-free"), 2))")
