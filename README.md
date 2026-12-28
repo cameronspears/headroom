@@ -95,11 +95,13 @@ headroom: finished 4 of 4 in 9s, 0 failed. Logs: ~/Library/Logs/Headroom/runs/..
 | :--- | :--- |
 | `-j N` | Cap batch concurrency at `N` (1 or more) |
 | `--timeout S` | Stop a hung job (and everything it started) after `S` seconds |
-| `--expect FILE` | Fail a job that exits 0 without creating `FILE` |
+| `--expect FILE` | Require a new or updated file. For several jobs, use `--expect 'result-{job}.json'` for result-1.json, result-2.json, and so on. |
 | `--label NAME` | Name the batch in the menu bar panel and logs |
 | `-- cmd ...` | Run a single command once memory fits |
 
-Jobs run non-interactively (so prompts like `sudo` fail fast instead of hanging), keep per-job logs for 14 days, and share a single memory budget across multiple simultaneous batches. Check what Headroom has learned anytime with `headroom learned`.
+Headroom reserves at least 256 MiB for a new kind of job. Across batches, it measures one unfamiliar job at a time. Jobs with known sizes can still run together. To see the measurements, run `headroom learned`.
+
+Jobs run without a terminal, so prompts fail fast. Headroom keeps each job’s log for 14 days.
 
 ---
 

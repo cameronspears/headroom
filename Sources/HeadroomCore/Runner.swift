@@ -15,6 +15,8 @@ public final class Runner {
 
     struct Job {
         let index: Int, signature: String, pid: pid_t, started: Date, reserved: UInt64
+        let measuring: Bool
+        let previousOutput: FileStamp?
         var footprint: UInt64 = 0, peak: UInt64 = 0, growthPerSec: Double = 0
         var cpuNanos: UInt64 = 0, cpuCores: Double = 0
         /// Most cores seen at once. On a busy Mac the average is squeezed by others; the peak shows what it wants.
@@ -110,6 +112,11 @@ public final class Runner {
     // MARK: - The loop
 
     public func run() -> Result {
+        if commands.count > 1, let expect, !expect.contains("{job}") {
+            say("Give each job its own file. Use --expect 'result-{job}.json' for result-1.json, result-2.json, and so on.")
+            close(kq)
+            return Result(total: commands.count, failed: commands.count, seconds: 0, logDir: logDir)
+        }
         // Signals arrive as kqueue events instead of handlers, so nothing runs inside a signal handler and the loop
         // notices at once. SIGHUP too: a closed terminal used to kill the batch and leave its jobs running unseen.
         heard = Self.stopSignals.filter { sig in
@@ -220,7 +227,13 @@ public final class Runner {
         var started = false
         // What was taken is published before the next batch may decide.
         defer { if started { writeStatus() }; if locked { flock(lock, LOCK_UN) }; if lock >= 0 { close(lock) } }
-        let other = Int64(Runner.reservedByOthers())
+        let others = Runner.activeBatches().filter { $0.pid != getpid() }
+        let other = others.reduce(Int64(0)) { $0 + Int64($1.reserved) }
+        // A nested batch runs in the session of the job that started it. It must
+        // not wait for its own parent to finish before it can make progress.
+        let session = getsid(0)
+        var learning = running.values.contains { $0.measuring } ||
+            others.contains { $0.measuring != nil && $0.measuring != session }
         let free = Int64(status.availableBytes) - other
         var room = Governor.plannable(status, squeezedSince: squeezedSince) - Int64(reserve)
             - other - Int64(expectedGrowth())
@@ -237,15 +250,20 @@ public final class Runner {
             if same.count >= target(sig, same: same) { break }
             if let cap = maxParallel, running.count >= cap { break }
             let need: Int64
+            let measuring: Bool
             if Governor.anonymousPython(sig) {
+                measuring = inlinePeaks[commands[idx]] == nil
                 let safe = !braking && !spike && status.pressure == .normal && free >= Governor.bigBytes
                 let peak = max(inlinePeaks[commands[idx]] ?? 0, safe ? 0 : profiles.peak(sig) ?? 0)
                 need = max(Governor.unknownCost, Int64(peak))
-            } else if let p = profiles.peak(sig) { need = Int64(p) }
-            // Unknown kind: the first copy runs to the end before any other starts. Its size while running proves
-            // nothing: a Blender bake loads at 200 MB, sits still, then grows to 5 GB once it renders.
-            else if !same.isEmpty { break }
-            else { need = 0 }
+            } else if let p = profiles.peak(sig) {
+                measuring = false
+                need = Int64(p)
+            } else {
+                measuring = !Governor.isCheck(sig)
+                need = Governor.unknownCost
+            }
+            if measuring && learning { break }
             // A lone job runs even without room, so the batch always moves. Not one known to need 1 GB or more than is
             // really free (another batch's Blender, apps): it waits, at most 10 minutes, so nothing waits forever.
             if !running.isEmpty && need > room { break }
@@ -259,7 +277,8 @@ public final class Runner {
                 }
             }
             waiting = nil
-            guard launch(idx, reserved: UInt64(need)) else { pending.removeFirst(); failed += 1; continue }
+            guard launch(idx, reserved: UInt64(need), measuring: measuring) else { pending.removeFirst(); failed += 1; continue }
+            if measuring { learning = true }
             pending.removeFirst()
             room -= need
             started = true
@@ -311,7 +330,7 @@ public final class Runner {
         return best
     }
 
-    private func launch(_ idx: Int, reserved: UInt64) -> Bool {
+    private func launch(_ idx: Int, reserved: UInt64, measuring: Bool) -> Bool {
         let log = logDir.appendingPathComponent("job-\(idx + 1).log").path
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
@@ -339,11 +358,14 @@ public final class Runner {
         var pid: pid_t = 0
         let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sh"), strdup("-c"), strdup(commands[idx]), nil]
         defer { argv.forEach { free($0) } }
+        let previous = outputPath(idx).flatMap(FileStamp.init)
+        let start = Date()
         guard posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, environ) == 0 else {
             say("[\(idx + 1)/\(commands.count)] could not start: \(commands[idx])")
             return false
         }
-        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: Date(), reserved: reserved, limit: limit(signatures[idx]))
+        running[pid] = Job(index: idx, signature: signatures[idx], pid: pid, started: start, reserved: reserved,
+                           measuring: measuring, previousOutput: previous, limit: limit(signatures[idx]))
         // Wake the loop the moment it exits. If it already has, the next look reaps it anyway.
         var exit = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT), fflags: NOTE_EXIT, data: 0, udata: nil)
         _ = kevent(kq, &exit, 1, nil, 0, nil)
@@ -353,13 +375,26 @@ public final class Runner {
 
     // MARK: - Watching and learning
 
-    /// Why the expected file doesn't prove this job's work, or nil if it does.
-    func staleOutput(since started: Date) -> String? {
-        guard let expect else { return nil }
-        var st = stat()
-        guard stat(expect, &st) == 0 else { return "it doesn't exist" }
-        let written = Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9)
-        return written < started.addingTimeInterval(-1) ? "it was last written \(Runner.duration(Date().timeIntervalSince(written))) ago, before the job started" : nil
+    private func outputPath(_ index: Int) -> String? {
+        expect?.replacingOccurrences(of: "{job}", with: String(index + 1))
+    }
+
+    struct FileStamp: Equatable {
+        let inode: ino_t, size: off_t, seconds: Int, nanos: Int
+        init?(_ path: String) {
+            var st = stat()
+            guard stat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+            inode = st.st_ino
+            size = st.st_size
+            seconds = st.st_mtimespec.tv_sec
+            nanos = st.st_mtimespec.tv_nsec
+        }
+    }
+
+    private func staleOutput(_ path: String, for job: Job) -> String? {
+        guard let file = FileStamp(path) else { return "no regular file" }
+        if file == job.previousOutput { return "the file did not change" }
+        return file.seconds < Int(job.started.timeIntervalSince1970) - 1 ? "the file predates the job" : nil
     }
 
     /// How long a job of this kind may run: --timeout, else 3 times its usual time and at least 2 minutes. Nil when
@@ -415,9 +450,9 @@ public final class Runner {
                 // The shell's own words, so a missing program can't hide in a log nobody reads.
                 let last = (try? String(contentsOfFile: logPath, encoding: .utf8))?.split(separator: "\n").last.map(String.init) ?? ""
                 say("[\(job.index + 1)/\(commands.count)] didn't start: \(code == 127 ? "command not found" : "not allowed to run")\(last.isEmpty ? "" : " (\(last))"). Check the name; on a Mac, GNU tools like `timeout` aren't there (use --timeout).")
-            } else if code == 0, let stale = staleOutput(since: job.started) {
+            } else if code == 0, let path = outputPath(job.index), let stale = staleOutput(path, for: job) {
                 failed += 1
-                say("[\(job.index + 1)/\(commands.count)] exited 0 but didn't write \(expect!): \(stale). Don't trust its results. Log: \(logPath)")
+                say("[\(job.index + 1)/\(commands.count)] exited 0 but didn't write \(path): \(stale). Don't trust its results. Log: \(logPath)")
             } else if code == 0 {
                 done += 1
                 // Too quick to be sampled even once: the kernel's own record of its largest size is all there is.
@@ -528,13 +563,15 @@ public final class Runner {
     public struct Status: Codable {
         public let pid: Int32, label: String, total: Int, done: Int, failed: Int, running: Int
         public let reserved: UInt64, eta: Double?, updated: Date
+        public let measuring: pid_t?
     }
 
     private func writeStatus() {
         let sig = mainSignature
         let eta = estimate(sig, remaining: pending.count + running.count, k: max(1, running.count))
         let s = Status(pid: getpid(), label: label, total: commands.count, done: done, failed: failed,
-                       running: running.count, reserved: expectedGrowth(), eta: eta, updated: Date())
+                       running: running.count, reserved: expectedGrowth(), eta: eta, updated: Date(),
+                       measuring: running.values.first { $0.measuring }?.pid)
         try? JSONEncoder().encode(s).write(to: statusFile, options: .atomic)
     }
 

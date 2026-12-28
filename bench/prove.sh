@@ -375,6 +375,13 @@ touch -t 202601010000 "$T/results.json"
 cd "$T" && stale=$("$H" run --expect "$T/results.json" -- true 2>&1); fresh=$("$H" run --expect "$T/results.json" -- "echo ok > results.json" 2>&1); cd "$ROOT"
 echo "$stale" | grep -q "didn't write" && echo "$fresh" | grep -q "1 of 1.*0 failed" \
     && pass "8d stale results: a job that left an old results file failed; one that wrote it passed" || fail "8d stale results: $(echo "$stale" | tail -1) / $(echo "$fresh" | tail -1)"
+(
+    cd "$T" || exit 1
+    printf '%s\n' 'echo first > result-1' 'echo second > result-2' | "$H" run --expect 'result-{job}' || exit 1
+    printf '%s\n' 'echo again > result-1' true | "$H" run --expect 'result-{job}' && exit 1
+    printf '%s\n' true true | "$H" run --expect result-1 && exit 1
+    exit 0
+) && pass "8e each job writes its own result" || fail "8e missing or shared result"
 hook() { printf '{"tool_input":{"command":%s}}' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1")" | "$H" hook; }
 rm -f "$T/hook-warned"
 python3 - "$T" <<'PY'
