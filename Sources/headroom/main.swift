@@ -3,7 +3,7 @@ import HeadroomCore
 
 let args = Array(CommandLine.arguments.dropFirst())
 let json = args.contains("--json")
-let usage = "usage: headroom [status|leftovers|clean [--all]|stop <pid>|chats [--close]|check <GB>|run|govern [--watch] [--scope PID]|learned|report|disk|hook [install|uninstall]] [--json]"
+let usage = "usage: headroom [status|history [hours]|leftovers|clean [--all]|stop <pid>|chats [--close]|check <GB>|run|govern [--watch] [--scope PID]|learned|report|disk|hook [install|uninstall] [--codex]] [--json]"
 if args.first.map({ ["--help", "-h", "help"].contains($0) }) == true { print(usage); exit(0) }
 let command = args.first { !$0.hasPrefix("-") } ?? "status"
 let s = MemoryStatus.read()
@@ -36,7 +36,12 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
         FastPath.touch(warned)
         lines.append("Memory is tight. \(formatBytes(status.availableBytes)) free of \(formatBytes(status.totalBytes)). Let running jobs finish before starting more heavy work.")
     }
-    if !heavy.isEmpty {
+    // A benchmark's launching script can be far smaller than its Chrome helpers.
+    let browserJob = ran.contains { $0.hasSuffix("frame-bench.mjs") || $0.hasSuffix("light-bench.mjs") || $0 == "playwright" }
+    if browserJob {
+        lines.append("Run one browser benchmark or Playwright worker at a time. Check headroom status first, wait if memory is tight, and close the test browser between batches.")
+    }
+    if !heavy.isEmpty, !browserJob {
         let reserved = Runner.activeBatches().reduce(Int64(0)) { $0 + Int64($1.reserved) }
         let spare = status.pressure == .normal ? UInt64(max(0, Governor.plannable(status) - Int64(reserve) - reserved)) : 0
         for p in heavy.prefix(3) {
@@ -58,7 +63,7 @@ func shellQuote(_ w: String) -> String {
 }
 
 /// Where this program really is. The first argument can't be trusted: typed as plain `headroom` it is just
-/// the name, which once pointed the hourly disk job at a file that didn't exist.
+/// the name, which once pointed the scheduled disk job at a file that didn't exist.
 var myPath: String { (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path }
 
 func printJSON<T: Encodable>(_ v: T) {
@@ -67,6 +72,35 @@ func printJSON<T: Encodable>(_ v: T) {
 }
 
 switch command {
+case "history":
+    let raw = args.dropFirst().first { $0 != "--json" } ?? "3"
+    guard let hours = Double(raw), hours > 0, hours.isFinite else {
+        print("Use headroom history [hours] [--json]"); exit(2)
+    }
+    let since = Date().timeIntervalSince1970 - hours * 3600
+    let rows = Measure.read("performance.jsonl").filter { ($0["at"] as? Double ?? 0) >= since }
+    if json {
+        let data = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+        print(String(decoding: data, as: UTF8.self))
+        break
+    }
+    guard !rows.isEmpty else { print("No samples yet in this period. Allow two background refreshes."); break }
+    let clock = DateFormatter()
+    clock.dateFormat = "MM-dd HH:mm:ss"
+    func value(_ r: [String: Any], _ k: String) -> Int { r[k] as? Int ?? 0 }
+    func stamp(_ r: [String: Any]) -> String { clock.string(from: Date(timeIntervalSince1970: r["at"] as? Double ?? 0)) }
+    print("\(rows.count) samples · \(stamp(rows.first!)) to \(stamp(rows.last!))")
+    print("CPU is machine-wide. Process CPU is per core. I/O covers observed user processes.")
+    for (key, title) in [("cpu_pct","Highest CPU"),("swapout_kib","Most swap written"),("browser_mib","Largest test browsers"),("logical_write_kib","Most logical writes"),("read_kib","Most disk reads"),("write_kib","Most disk writes"),("spotlight_pct","Highest Spotlight CPU"),("cloud_pct","Highest sync CPU")] {
+        guard let r = rows.max(by: { value($0,key) < value($1,key) }), value(r,key) > 0 else { continue }
+        let unit = key.hasSuffix("pct") ? "%" : key.hasSuffix("mib") ? " MiB" : " KiB"
+        let who = (r["leaders"] as? [String: Int] ?? [:]).sorted { $0.value > $1.value }.prefix(2).map { "\($0.key) \($0.value)%" }.joined(separator: ", ")
+        let io = r["io_leader"] as? String ?? ""
+        let detail = key.contains("write") || key.contains("read") ? "top combined I/O " + io : who
+        print("\(stamp(r))  \(title) \(value(r,key))\(unit) · \(value(r,"free_mib")) MiB free · \(detail)")
+    }
+    if rows.allSatisfy({value($0,"swapout_kib") == 0}) { print("No swap writes observed during sampled intervals.") }
+
 case "status":
     if json { printJSON(report); break }
     let swap = s.swapUsedBytes.map(formatBytes) ?? "unknown"
@@ -99,6 +133,9 @@ case "chats":
     func ago(_ d: Date) -> String { let m = Int(Date().timeIntervalSince(d) / 60); return m >= 120 ? "\(m / 60) h" : "\(m) min" }
     let done = report.sessions.filter { $0.shouldClose() }
     if report.codexBytes > 0 { print("\(formatBytes(report.codexBytes))  Codex service (shared across chats)") }
+    for c in report.antigravityChats {
+        print(String(format: "%9@  %@ — %@", "Antigrav", c.name, c.running ? "running" : "active"))
+    }
     for c in report.sessions {
         let state = c.shouldClose() ? "finished \(ago(c.finishedSince!)) ago, will close"
             : c.finishedSince.map { "finished \(ago($0)) ago" }
@@ -152,69 +189,140 @@ case "govern":
     RunLoop.main.run()
 
 case "hook" where ["install", "uninstall"].contains(args.dropFirst().first ?? ""):
-    // Add or remove the hook in ~/.claude/settings.json, keeping everything else and a backup.
+    // Add or remove notices for Codex, Claude Code and Antigravity,
+    // keeping everything else and a permanent first backup.
+    let installing = args.dropFirst().first == "install"
     let home = ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser
-    // The file a link points to: written in place of the link, a symlinked settings.json became a plain copy.
-    let url = home.appendingPathComponent(".claude/settings.json").resolvingSymlinksInPath()
-    // Never write over settings that couldn't be read. A file that was cut short, unreadable, or not what Claude Code
-    // writes was read as empty, and the hook was saved over it: every other setting was gone, with no backup after the first.
-    func refuse(_ why: String) -> Never {
-        print("Left ~/.claude/settings.json unchanged: \(why) Fix the file (or move it aside), then run this again.")
-        exit(1)
-    }
-    var settings: [String: Any] = [:]
-    if FileManager.default.fileExists(atPath: url.path) {
-        guard let data = FileManager.default.contents(atPath: url.path) else { refuse("it can't be read.") }
-        if !data.allSatisfy({ " \t\r\n".utf8.contains($0) }) {
-            guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { refuse("it isn't valid JSON settings.") }
-            settings = parsed
-        }
-    }
+    let fm = FileManager.default
     let me = myPath
-    guard settings["hooks"] == nil || settings["hooks"] is [String: Any] else { refuse("its \"hooks\" isn't in the form Claude Code uses.") }
-    var hooks = settings["hooks"] as? [String: Any] ?? [:]
-    guard hooks["PreToolUse"] == nil || hooks["PreToolUse"] is [[String: Any]] else { refuse("its \"PreToolUse\" hooks aren't in the form Claude Code uses.") }
-    var pre = (hooks["PreToolUse"] as? [[String: Any]] ?? []).filter { entry in
-        !((entry["hooks"] as? [[String: Any]]) ?? []).contains { c in
-            ["headroom hook", "headroom' hook"].contains { (c["command"] as? String)?.hasSuffix($0) == true }
+    let hookCmd = "\(shellQuote(me)) hook"
+
+    func readJSONObject(at url: URL, display: String) -> [String: Any] {
+        func refuse(_ why: String) -> Never {
+            print("Left \(display) unchanged: \(why) Fix the file (or move it aside), then run this again.")
+            exit(1)
+        }
+        guard fm.fileExists(atPath: url.path) else { return [:] }
+        guard let data = fm.contents(atPath: url.path) else { refuse("it can't be read.") }
+        if data.allSatisfy({ " \t\r\n".utf8.contains($0) }) { return [:] }
+        guard let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { refuse("it isn't valid JSON settings.") }
+        return parsed
+    }
+
+    func saveJSONObject(_ obj: [String: Any], to url: URL) {
+        let backup = url.appendingPathExtension("before-headroom")
+        do {
+            if fm.fileExists(atPath: url.path), !fm.fileExists(atPath: backup.path) {
+                try fm.copyItem(at: url, to: backup)
+            }
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .withoutEscapingSlashes])
+                .write(to: url, options: .atomic)
+        } catch {
+            print("Couldn't update \(url.path). \(error.localizedDescription)")
+            exit(1)
         }
     }
-    if args.dropFirst().first == "install" {
-        pre.append(["matcher": "Bash", "hooks": [["type": "command", "command": "\(shellQuote(me)) hook", "timeout": 5]]])
+
+    // Claude and Codex use the same matcher groups. Antigravity adds a turn hook.
+    // Validate all selected files before writing any. Keep other commands in shared groups.
+    let onlyCodex = args.contains("--codex")
+    let codexHome = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".codex")
+    let hasClaude = fm.fileExists(atPath: home.appendingPathComponent(".claude").path)
+    let hasAntigravity = fm.fileExists(atPath: home.appendingPathComponent(".gemini").path)
+        || fm.fileExists(atPath: "/Applications/Antigravity.app")
+    let hasCodex = fm.fileExists(atPath: codexHome.path)
+    typealias Object = [String: Any]
+    var changes: [(URL, Object)] = []
+    func configure(_ file: URL, enabled: Bool, matcher: String, codex: Bool = false) {
+        let url = file.resolvingSymlinksInPath()
+        guard installing ? enabled : fm.fileExists(atPath: url.path) else { return }
+        let original = readJSONObject(at: url, display: url.path)
+        let antigravity = matcher == "run_command"
+        let key = antigravity ? "headroom" : "hooks"
+        guard var hooks = (original[key] ?? Object()) as? Object,
+              let entries = (hooks["PreToolUse"] ?? [Object]()) as? [Object],
+              let turns = (hooks["PreInvocation"] ?? [Object]()) as? [Object] else {
+            print("Unexpected hook format. Left \(url.path) unchanged.")
+            exit(1)
+        }
+        let suffix = codex ? " --codex" : ""
+        let command = hookCmd + suffix
+        let ours: Object = ["type": "command", "command": command, "timeout": 5]
+        func belongsToHeadroom(_ hook: Object) -> Bool {
+            guard let cmd = hook["command"] as? String else { return false }
+            return cmd == command || cmd == "headroom hook" + suffix
+        }
+        var pre = entries.compactMap { entry -> Object? in
+            guard let list = entry["hooks"] as? [Object] else { return entry }
+            let rest = list.filter { !belongsToHeadroom($0) }
+            if rest.count == list.count { return entry }
+            if rest.isEmpty { return nil }
+            var copy = entry
+            copy["hooks"] = rest
+            return copy
+        }
+        if installing { pre.append(["matcher": matcher, "hooks": [ours]]) }
+        if !(entries as NSArray).isEqual(to: pre) {
+            hooks["PreToolUse"] = pre.isEmpty ? nil : pre
+        }
+        if antigravity {
+            var keep = turns.filter { !belongsToHeadroom($0) }
+            if installing { keep.append(ours) }
+            if !(turns as NSArray).isEqual(to: keep) {
+                hooks["PreInvocation"] = keep.isEmpty ? nil : keep
+            }
+        }
+        var settings = original
+        if (original[key] as? NSDictionary)?.isEqual(to: hooks) == true { return }
+        settings[key] = hooks.isEmpty ? nil : hooks
+        if !(original as NSDictionary).isEqual(to: settings) { changes.append((url, settings)) }
     }
-    hooks["PreToolUse"] = pre.isEmpty ? nil : pre
-    settings["hooks"] = hooks.isEmpty ? nil : hooks
-    // Keep the first backup forever: it's the one from before Headroom ever touched the file.
-    let backup = url.appendingPathExtension("before-headroom")
-    if FileManager.default.fileExists(atPath: url.path), !FileManager.default.fileExists(atPath: backup.path) {
-        try? FileManager.default.copyItem(at: url, to: backup)
+    configure(codexHome.appendingPathComponent("hooks.json"), enabled: onlyCodex || hasCodex, matcher: "^Bash$", codex: true)
+    if !onlyCodex {
+        configure(home.appendingPathComponent(".claude/settings.json"),
+                  enabled: hasClaude || (!hasAntigravity && !hasCodex), matcher: "Bash")
+        configure(home.appendingPathComponent(".gemini/config/hooks.json"), enabled: hasAntigravity, matcher: "run_command")
     }
-    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    // In one step, so a crash halfway can't leave half a file.
-    do { try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .withoutEscapingSlashes]).write(to: url, options: .atomic) }
-    catch { print("Couldn't write \(url.path): \(error.localizedDescription). Nothing was changed."); exit(1) }
-    print(args.dropFirst().first == "install"
-          ? "Hook added to ~/.claude/settings.json (backup: settings.json.before-headroom). New Claude Code sessions pick it up."
-          : "Hook removed from ~/.claude/settings.json (backup: settings.json.before-headroom).")
+    for (file, settings) in changes {
+        saveJSONObject(settings, to: file)
+        print(installing ? "Added Headroom to \(file.path)." : "Removed Headroom from \(file.path).")
+    }
+    if changes.isEmpty { print("No hook settings changed.") }
+    if installing && (onlyCodex || hasCodex) { print("Review the Codex hook in /hooks before use.") }
 
 case "hook":
-    // Claude Code PreToolUse hook: tell the agent about memory before it launches heavy work.
-    let input = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any]
-    let command = ((input?["tool_input"] as? [String: Any])?["command"] as? String) ?? ""
-    let note = [hookNote(command: command, status: s), Disk.hookNote().map { "Headroom: " + $0 }].compactMap { $0 }.joined(separator: " ").nilIfEmpty
+    let input = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any] ?? [:]
+    let turn = input["hookEventName"] as? String == "PreInvocation"
+    let tool = input["toolCall"] as? [String: Any]
+    let antigravity = turn || tool != nil || input["conversationId"] != nil
+    let shell = tool?["args"] as? [String: Any]
+    let command = shell?["CommandLine"] as? String ?? (input["tool_input"] as? [String: Any])?["command"] as? String ?? ""
+    // Antigravity requests a notice before every invocation. Only the first needs one.
+    if turn, (input["invocationNum"] as? Int ?? 0) != 0 { print("{}"); break }
+    let note = [hookNote(command: command, status: s), Disk.hookNote().map { "Headroom: " + $0 }]
+        .compactMap { $0 }.joined(separator: " ").nilIfEmpty
     if let note {
-        let out = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "additionalContext": note]]
-        print(String(decoding: try! JSONSerialization.data(withJSONObject: out), as: UTF8.self))
-    }
-    // Measurement: did it speak, why, and does this session use `headroom run`? Never the command itself.
+        let result: [String: Any]
+        if turn {
+            result = ["injectSteps": [["systemMessage": ["systemMessage": note]]]]
+        } else if antigravity {
+            result = ["reason": note]
+        } else {
+            result = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "additionalContext": note]]
+        }
+        print(String(decoding: try! JSONSerialization.data(withJSONObject: result), as: UTF8.self))
+    } else if antigravity { print("{}") }
+    if turn && note == nil { break }
     var said: [String] = []
     if note?.contains("Memory is tight") == true { said.append("tight") }
     if note?.contains("peaks at") == true { said.append("heavy") }
     if note?.contains("Disk is nearly full") == true { said.append("disk") }
-    // Sessions working on Headroom itself are marked, so building Headroom doesn't skew its own numbers.
-    let dev = ((input?["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" }) ?? false
-    FastPath.appendLog("hook.jsonl", ["session": (input?["session_id"] as? String) ?? "", "spoke": note != nil,
-                                  "said": said, "used_run": command.contains("headroom run"), "dev": dev])
+    let dev = (input["cwd"] as? String).map { ($0 as NSString).lastPathComponent == "headroom" } ?? false
+    let agent = antigravity ? "antigravity" : args.contains("--codex") ? "codex" : "claude"
+    FastPath.appendLog("hook.jsonl", ["session": input[antigravity ? "conversationId" : "session_id"] as? String ?? "",
+                                      "agent": agent, "spoke": note != nil, "said": said,
+                                      "used_run": command.contains("headroom run"), "dev": dev])
 
 case "disk":
     // Disk space: store identical files once, start new worktrees shared, trim package caches. Never deletes your files.
@@ -258,7 +366,7 @@ case "disk":
     case "install":
         if !FileManager.default.fileExists(atPath: Governor.stateDir.appendingPathComponent("disk.json").path) { Disk.save(Disk.config()) }
         try Disk.install(executable: me)
-        print("Disk care is on: every hour, and whenever a new worktree appears. Watching: " + Disk.config().roots.joined(separator: ", "))
+        print("Disk care is on: every six hours, and whenever a new worktree appears. Watching: " + Disk.config().roots.joined(separator: ", "))
     case "uninstall":
         Disk.uninstall()
         print("Disk care is off. Files already stored once stay that way; nothing else changes.")
@@ -308,7 +416,7 @@ case "report":
     // Who was using memory when each episode began, weighted by how much it swapped.
     var share: [String: Double] = [:], weight = 0.0
     for e in after {
-        let w = Double(max(1, e["mb"] as? Int ?? 1)), parts = ["agent_work_mb", "sessions_mb", "claude_app_mb", "other_mb"]
+        let w = Double(max(1, e["mb"] as? Int ?? 1)), parts = ["test_browser_mb", "codex_mb", "agent_work_mb", "sessions_mb", "claude_app_mb", "antigravity_app_mb", "other_mb"]
         let total = Double(parts.map { e[$0] as? Int ?? 0 }.reduce(0, +))
         guard total > 0 else { continue }
         for k in parts { share[k, default: 0] += w * Double(e[k] as? Int ?? 0) / total }
@@ -316,7 +424,16 @@ case "report":
     }
     if weight > 0 {
         let pct = { (k: String) in Int((share[k] ?? 0) / weight * 100) }
-        print("  Memory when they began: agent work \(pct("agent_work_mb"))%, Claude sessions \(pct("sessions_mb"))%, the Claude app \(pct("claude_app_mb"))%, everything else \(pct("other_mb"))%.")
+        let agy = pct("antigravity_app_mb")
+        let apps = agy > 0
+            ? "Claude \(pct("claude_app_mb"))%, Antigravity \(agy)%"
+            : "the Claude app \(pct("claude_app_mb"))%"
+        print("  Memory when they began: agent work \(pct("agent_work_mb"))%, agent sessions \(pct("sessions_mb"))%, \(apps), Codex service \(pct("codex_mb"))%, test browsers \(pct("test_browser_mb"))%, everything else \(pct("other_mb"))%.")
+    }
+    let recent = after.filter { $0["test_browser_mb"] != nil }
+    if !recent.isEmpty {
+        let peak = recent.map { $0["test_browser_mb"] as? Int ?? 0 }.max() ?? 0
+        print("  Across \(recent.count) browser-aware snapshots, test browsers peaked at \(peak) MB at swap onset.")
     }
     // Which chats keep turning up when swapping starts: worth closing first.
     var chatTimes: [String: Int] = [:], chatMB: [String: Int] = [:]
@@ -343,8 +460,9 @@ case "report":
     let verdict: String
     if days(after) < 7 { verdict = String(format: "Not final until 7 days of data (%.1f so far).", days(after)) }
     else if agentShare > 0.25 { verdict = String(format: "Not solved: agent work was %.0f%% of memory when swapping began. The goal is under 25%%.", agentShare * 100) }
-    else if !before.isEmpty, aDay > bDay / 4 { verdict = String(format: "Agent work is no longer the cause, but swapping only fell from %.1f to %.1f GB a day: the rest is apps and open sessions.", bDay / 1024, aDay / 1024) }
-    else { verdict = "Solved: agent work isn't what swaps, swapping fell by at least 75%, and no wrong pauses." }
+    else if before.isEmpty || bDay == 0 { verdict = "No earlier swap writes to compare." }
+    else if aDay > bDay / 4 { verdict = String(format: "Swap writes changed from %.1f to %.1f GB a day.", bDay / 1024, aDay / 1024) }
+    else { verdict = "Swap writes fell by at least 75%. Snapshots show memory use at onset, not which process triggered it." }
     print("Verdict: " + verdict)
 
 case "bench-report":

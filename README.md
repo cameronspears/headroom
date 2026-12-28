@@ -43,15 +43,17 @@ cd headroom
 
 This builds `Headroom.app`, copies it to `/Applications`, and registers it to start at login (and auto-restart if it ever crashes, so no waiting job is ever left paused).
 
-**Connect it to Claude Code (optional, recommended):**
+**Connect your agents (optional)**
+
+Run this command to add memory and disk warnings to the agents Headroom detects.
 
 ```sh
 /Applications/Headroom.app/Contents/Resources/bin/headroom hook install
 ```
 
-Adds one `PreToolUse` entry to `~/.claude/settings.json` and keeps a backup as `settings.json.before-headroom`. New Claude Code sessions pick it up automatically.
+Headroom supports [Codex](https://developers.openai.com/codex/hooks/), [Claude Code](https://code.claude.com/docs/en/hooks), and [Antigravity](https://antigravity.google/docs/hooks/). It keeps the first copy of each settings file with the suffix `.before-headroom`. The warnings leave commands and permissions unchanged.
 
-*(Headroom isn't notarized by Apple yet, which is why you build from source.)*
+For Codex alone, use `headroom hook install --codex`. In Codex, type `/hooks` to review the Bash hook before you trust it. Headroom uses `$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`. To remove just the Codex hook, run `headroom hook uninstall --codex`.
 
 ---
 
@@ -61,13 +63,15 @@ Headroom lists the shared Codex service once and groups plugin helpers by name. 
 
 If macOS hides memory pressure or swap use from an agent, Headroom reads the menu bar app’s most recent figures. After 5 seconds without an update, the figures expire. If pressure is unknown, `headroom check` tells the agent to wait.
 
+- **CPU alerts.** If a process uses at least 80% of one CPU core for 5 minutes, Headroom flags it in the menu bar and sends one notification. The panel lists up to 3 busy processes. The warning clears when the load falls or the process exits. CPU alerts never pause or stop a job.
+- **Test browsers.** Headroom groups Chrome and Chromium sessions that use remote debugging and a temporary profile. Their helpers count toward the same total. This changes only how Headroom reports memory use.
 - **Free memory.** The menu bar shows how much memory is free. Click the number to see which jobs, chats, apps, and projects use the most.
 - **Starts jobs as memory becomes available.** If memory use spikes, Headroom delays new jobs and checks again. Work in progress keeps running.
 - **Runs batches at peak speed (`headroom run`):** Learns each job's peak memory, CPU cores, and fastest batch size—because running 2 or 3 renders at once often finishes faster than 8 fighting over the chip.
 - **Closes finished Claude chats:** Closes idle Claude desktop chats 30 minutes after they finish (and only when nothing they started is still running). Clicking a closed chat in Claude reopens it with its full history in ~1.5 s. Terminal chats are never closed.
 - **Cleans up leftovers:** Stops orphaned dev servers and test browsers whose terminal or session closed—with one click in the panel, via `headroom clean`, or automatically when memory gets tight.
 - **Keeps your disk from filling up (`headroom disk`):** Deduplicates identical files across agent git worktrees using APFS clones, shares `node_modules` for new worktrees in seconds, and trims package caches—without deleting your files.
-- **Tells your agent before it overshoots:** The Claude Code hook stays silent on normal commands and speaks up only when memory/disk is tight or a command is about to launch a program known to be heavy.
+- **Agent warnings.** Headroom warns about low memory, low disk space, and commands that previously used a lot of memory. It also reminds agents to run one browser benchmark or Playwright worker at a time.
 
 ---
 
@@ -121,32 +125,43 @@ Lives at `/Applications/Headroom.app/Contents/Resources/bin/headroom`.
 | `headroom leftovers` | List orphaned processes and why each counts as a leftover |
 | `headroom clean [--all]` | Stop leftovers in the current project (`--all` for everywhere) |
 | `headroom stop <pid>` | Stop one leftover and its entire child process tree |
-| `headroom chats [--close]` | List open Claude chats and memory held; `--close` closes finished ones |
+| `headroom chats [--close]` | Show Claude chats, active Antigravity chats, and shared Codex memory. `--close` closes only finished Claude chats. |
 | `headroom disk` | Free disk space, APFS clone savings, and biggest repos (`share`, `adopt`, `trim`, `watch`, `install`) |
 | `headroom learned` | Peak memory, CPU cores, and speed per batch size for each learned job |
+| `headroom history [hours]` | Show peak CPU use, test browser memory, swap writes, and disk activity. The default is 3 hours. |
 | `headroom report` | Memory held by Codex helpers Headroom closed in the last 24 hours, memory spikes, and swap writes |
 | `headroom govern [--watch]` | Run the governor in a terminal (`--watch` logs without holding; `--scope <pid>` limits to one tree) |
-| `headroom hook install` | Install or remove (`uninstall`) the Claude Code `PreToolUse` hook |
-| `--json` | Machine-readable output for `status`, `leftovers`, `chats`, and `disk status` |
+| `headroom hook install` | Add warnings for detected agents. Use `uninstall` to remove them or add `--codex` to change Codex alone. |
+| `--json` | Machine-readable output for `status`, `history`, `leftovers`, `chats`, and `disk status` |
 
 ---
 
+## Performance history
+
+Run `headroom history 24` for the past day. Add `--json` to see individual samples. The menu bar app samples about every 20 seconds. Headroom skips comparisons across gaps longer than 65 seconds.
+
+CPU use for the whole Mac tops out at 100%. For a process, 100% means one busy core. Headroom compares processes present in both samples, so it can miss short jobs and system services. Disk activity includes reads and writes. Logical writes include data that may stay in a cache.
+
+Headroom stores process names locally. It leaves out command arguments, paths, and chat titles. The two performance logs in `~/Library/Logs/Headroom` use about 16 MiB combined at most.
+
 ## Disk
 
-Headroom warns one agent when free disk space drops below 10 GB or 5% of the disk, whichever is larger. It warns again if free space drops below half or a quarter of that limit. Once space recovers to 1 GB above the limit, the next shortage gets a fresh warning.
+Headroom checks new worktrees right away. It schedules a full scan every 6 hours. A new worktree can trigger that scan up to 10 minutes early. [See how disk sharing works](DESIGN.md).
 
-Every agent session creates its own git worktree—often cloning gigabytes of identical files and `node_modules`. On one Mac, 145 worktrees held **109 GB**, almost all of it identical to the main checkout.
+When free space drops below 10 GB or 5% of the disk, whichever is larger, the first agent to check gets a warning. Other agents stay quiet until free space falls below half or a quarter of that limit. Once space recovers to 1 GB above the limit, the next shortage gets a fresh warning.
 
-`headroom disk` reclaims that space without deleting anything:
+Separate Git worktrees can contain gigabytes of identical files and dependencies. On one Mac, 145 worktrees held **109 GB**, almost all of it identical to the main checkout.
+
+Headroom keeps your files and worktrees intact. To preview disk savings, run `headroom disk share --dry-run`.
 
 ```sh
-headroom disk install            # runs hourly + the moment a new worktree appears
+headroom disk install            # runs every 6 hours and when a new worktree appears
 headroom disk watch ~/code       # add a folder of repos (default: ~/Projects)
 headroom disk                    # free space, clone savings, and biggest repos
 headroom disk share --dry-run    # preview what can be shared; changes nothing
 ```
 
-- **APFS clones for identical files:** Byte-for-byte matches are stored once on disk while keeping separate paths, timestamps, and permissions. Editing one copy later transparently forks it back on macOS.
+- **APFS clones for identical files:** Byte-for-byte matches are stored once on disk while keeping separate paths, timestamps, and permissions. An edit affects only that copy.
 - **Instant shared `node_modules`:** New worktrees with matching lockfiles get a cloned `node_modules` in seconds (~0 bytes) instead of a fresh 1 GB install.
 - **Weekly cache trims:** Runs each tool's own cleanup (`pnpm store prune`, `uv cache prune`, `npm cache verify`, `brew cleanup`).
 - **Strict guardrails:** Never deletes a worktree, branch, or user file; never touches `.git`, open files, hard links, files under 64 KB, files modified in the last 24 hours, or anything outside watched folders.
@@ -214,7 +229,7 @@ bench/prove.sh          # full suite (~20 min)
 <details>
 <summary><strong>How it decides (memory math, crowds, learning, and overhead)</strong></summary>
 
-- **Agent detection:** Tracks processes under Claude Code, Codex, Gemini CLI, Cursor's agent, and opencode—including backgrounded jobs (`&`, `nohup`) via process group. Apps you open yourself are always their own group leader and never match.
+- **Agent detection:** Tracks processes under Claude Code, Codex, Gemini CLI, Antigravity, Cursor's agent, and opencode—including backgrounded jobs (`&`, `nohup`) via process group. Apps you open yourself are always their own group leader and never match.
 - **Truly free memory:** Counts free + purgeable + droppable file cache (speculative pages counted once, avoiding macOS's ~2 GB double-count). Plans into 80% of truly free memory, subtracts any newly compressed/swapped memory, and protects a reserve of 1 GB (or 1/16 of total RAM).
 - **Worker estimates.** Headroom adds 20% to each measured peak. When memory pressure is normal, it can use a worker’s own history and the size of matching workers in the same group. This keeps a large server from making every small worker wait.
 - **When jobs wait.** Headroom allows for memory growth before starting more copies. The copy that’s waited longest gets the first chance to start. A job growing by at least 256 MB per second triggers a warning across batches if it could fill the remaining space within 2 seconds.

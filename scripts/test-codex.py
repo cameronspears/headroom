@@ -1,6 +1,110 @@
 """Run with python3 scripts/test-codex.py path/to/headroom. No real settings changed."""
 import json, os, pathlib, select, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 binary = pathlib.Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory() as tmp:
+    # Give the test room even when the real disk is full.
+    env = dict(os.environ, HOME=tmp, CODEX_HOME=tmp, HEADROOM_STATE_DIR=tmp,
+               HEADROOM_TEST_DISK_FREE_MB=str(1 << 32))
+    config = pathlib.Path(tmp)/'hooks.json'
+    def hook(*args, payload=None, ok=True):
+        p = subprocess.run([binary,'hook',*args,'--codex'], env=env,
+                           input=json.dumps(payload), text=True, capture_output=True)
+        assert (p.returncode == 0) == ok, p
+        return p.stdout
+    original = {'hooks':{'PreToolUse':[{'matcher':'Bash','hooks':[{'type':'command','command':'echo other'}]}]}}
+    config.write_text(json.dumps(original))
+    hook('install')
+    hook('install')
+    pre = json.loads(config.read_text())['hooks']['PreToolUse']
+    assert len(pre)==2 and pre[1]['hooks'][0]['command'].endswith('hook --codex')
+    assert json.loads(config.with_suffix('.json.before-headroom').read_text()) == original
+    for command in ['node tools/frame-bench.mjs','npx playwright test']:
+        output = json.loads(hook(payload={'tool_name':'Bash','tool_input':{'command':command}}))
+        info = output['hookSpecificOutput']
+        assert 'permissionDecision' not in info and 'one browser' in info['additionalContext']
+    assert 'one browser' not in hook(payload={'tool_input':{'command':'echo playwright'}})
+    # Old profiles and cached warnings must not make checks look like a render.
+    (pathlib.Path(tmp)/'heavy.tsv').write_text('3700000000\theadroom\n3500000000\tpython -c\n3300000000\trender\n')
+    def note(command):
+        return hook(payload={'tool_input':{'command':command}})
+    for cmd in ['headroom check 3', 'headroom status', 'headroom hook --codex',
+                'python3 -c "print(1)"', 'python3 - < test.py']:
+        assert 'peaks at' not in note(cmd)
+    for cmd in ['headroom check 3 && render', 'headroom run -- render scene']:
+        result = note(cmd)
+        assert 'render' in result and result.count('peaks at') == 1, result
+    # Multiple agents can see the same low-space event at the same instant.
+    fs = os.statvfs(tmp)
+    limit = max(10240, fs.f_blocks * fs.f_frsize // 20 >> 20)
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(3 * limit // 4)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum('Disk is nearly full' in s for s in pool.map(note, ['ls']*12)) == 1
+    os.utime(pathlib.Path(tmp)/'disk-warned', (1, 1))
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(limit + 100)
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(3 * limit // 4)
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(limit // 3)
+    assert 'Disk is nearly full' in note('ls')
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = '500'
+    assert 'Disk is nearly full' in note('ls')
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(limit + 2048)
+    assert 'Disk is nearly full' not in note('ls')
+    env['HEADROOM_TEST_DISK_FREE_MB'] = str(3 * limit // 4)
+    assert 'Disk is nearly full' in note('ls')
+    hook('uninstall')
+    assert json.loads(config.read_text()) == original
+    config.write_text('{"hooks":false}')
+    hook('install',ok=False)
+    assert config.read_text() == '{"hooks":false}'
+    print('Codex hook checks passed')
+
+
+# Only remove Headroom's own command, even inside a shared matcher.
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    env = dict(os.environ, HOME=tmp, CODEX_HOME=str(root / ".codex"),
+               HEADROOM_STATE_DIR=tmp, HEADROOM_TEST_DISK_FREE_MB=str(1 << 32))
+    claude, agy = root / ".claude/settings.json", root / ".gemini/config/hooks.json"
+    claude.parent.mkdir()
+    agy.parent.mkdir(parents=True)
+    real = root / "linked.json"
+    real.write_text(json.dumps({"theme":"dark","hooks":{"Stop":[]}}))
+    claude.symlink_to(real)
+    agy.write_text('{"other":{"PreInvocation":[]}}')
+    def configure(action):
+        subprocess.run([binary, "hook", action], env=env, capture_output=True, check=True)
+    configure("install")
+    configure("install")
+    app = json.loads(agy.read_text())
+    assert len(app["headroom"]["PreInvocation"]) == 1
+    assert app["headroom"]["PreToolUse"][0]["matcher"] == "run_command"
+    settings = json.loads(claude.read_text())
+    extra = {"type":"command","command":"echo other"}
+    settings["hooks"]["PreToolUse"][0]["hooks"].append(extra)
+    real.write_text(json.dumps(settings))
+    configure("uninstall")
+    assert claude.is_symlink() and not (root/".codex/hooks.json").exists()
+    saved = json.loads(real.read_text())
+    assert saved["theme"] == "dark" and saved["hooks"]["Stop"] == []
+    assert saved["hooks"]["PreToolUse"] == [{"matcher":"Bash","hooks":[extra]}]
+    assert json.loads(agy.read_text()) == {"other":{"PreInvocation":[]}}
+    assert (root/"linked.json.before-headroom").exists()
+    def notice(payload):
+        response = subprocess.check_output([binary, "hook"], text=True, env=env, input=json.dumps(payload))
+        return json.loads(response)
+    tool = notice({"toolCall":{"name":"run_command","args":{"CommandLine":"npx playwright test"}}})
+    assert "one browser" in tool["reason"] and not ({"decision","overwrite"} & tool.keys())
+    env["HEADROOM_TEST_DISK_FREE_MB"] = "500"
+    initial = notice({"hookEventName":"PreInvocation","invocationNum":0})
+    assert "Disk is nearly full" in initial["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert notice({"hookEventName":"PreInvocation","invocationNum":1}) == {}
+    print("Claude Code and Antigravity hook checks passed")
+
 # A launcher exits but leaves both ends of the connection with a live client.
 # The fixture keeps running after EOF to reproduce a stuck stdio server.
 with tempfile.TemporaryDirectory(prefix="headroom-proof.") as tmp:

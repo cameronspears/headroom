@@ -124,9 +124,10 @@ final class MenuBarController: NSObject, NSWindowDelegate {
             .withSymbolConfiguration(config)
         image?.isTemplate = true
         button.image = image
-        button.title = label.free.isEmpty ? "" : " \(label.free)"
-        button.setAccessibilityLabel("\(label.health.word), \(label.free) free")
-        button.toolTip = "Headroom — \(label.health.word)"
+        let cpu = label.cpu ? " ⚠ CPU" : ""
+        button.title = (label.free.isEmpty ? "" : " \(label.free)") + cpu
+        button.setAccessibilityLabel("\(label.health.word), \(label.free) free\(cpu)")
+        button.toolTip = "Headroom — \(label.health.word)\(cpu)"
     }
 
     private func buildPanel() {

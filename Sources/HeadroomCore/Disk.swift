@@ -317,8 +317,7 @@ public enum Disk {
     }
 
     /// Files that programs have open, by disk and file number: one look at every process, repeated when over a second
-    /// old. Asking the kernel about each file instead took 35 ms a file. Processes of other users can't be seen, and
-    /// can't write your repos either.
+    /// old. Asking the kernel about each file instead took 35 ms a file. The check only sees processes owned by your account.
     final class OpenFiles {
         private struct ID: Hashable { let dev: Int32; let ino: UInt64 }
         private var ids: Set<ID> = []
@@ -562,7 +561,7 @@ public enum Disk {
 
     public static func trim(progress: ((String) -> Void)? = nil) -> UInt64? {
         // One disk job at a time: a `share` running meanwhile saved its own copy of the state over this one's record,
-        // and trimming (deep trimming, when the disk is nearly full) ran again the next hour.
+        // and trimming (deep trimming, when the disk is nearly full) ran again the next cycle.
         guard let fd = lock() else { return nil }
         defer { close(fd) }
         let (before, total) = space()
@@ -616,9 +615,9 @@ public enum Disk {
         return status & 0x7F == 0 ? (status >> 8) & 0xFF : 128 + (status & 0x7F)
     }
 
-    // MARK: - The hourly keeper
+    // MARK: - Scheduled maintenance
 
-    /// What launchd runs: every hour, and the moment a worktree folder changes.
+    /// What launchd runs: every six hours, and the moment a worktree folder changes.
     /// Each part does nothing when it has nothing to do.
     public static func keep() {
         // A broken disk.json would fall back to the default folders, ones you may never have chosen.
@@ -627,11 +626,11 @@ public enum Disk {
         var tries = 0
         while adopt().young, tries < 12 { sleep(5); tries += 1 }
         let s = state()
-        if s.lastShare.map({ Date().timeIntervalSince($0) > 3000 }) ?? true { _ = share(apply: true) }
+        if s.lastShare.map({ Date().timeIntervalSince($0) >= 6 * 3600 - 600 }) ?? true { _ = share(apply: true) }
         if s.lastTrim.map({ Date().timeIntervalSince($0) > 7 * 86400 }) ?? true { _ = trim() }
     }
 
-    // MARK: - Run at login and every hour
+    // MARK: - Run at login and every six hours
 
     static let label = "dev.headroom.disk"
     static var plist: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
@@ -643,7 +642,7 @@ public enum Disk {
             "Label": label,
             "ProgramArguments": [executable, "disk", "keep"],
             "RunAtLoad": true,
-            "StartInterval": 3600,
+            "StartInterval": 6 * 3600,
             "WatchPaths": worktreeFolders(),     // a new worktree wakes it at once
             "ProcessType": "Background",         // lowest priority for chip and disk
             "LowPriorityIO": true,
@@ -750,7 +749,7 @@ public enum Disk {
         }
         for r in s.unreadable { out.append("Couldn't read \(r). Allow Headroom under System Settings > Privacy & Security > Files and Folders.") }
         out.append("")
-        out.append(isInstalled ? "Running every hour, and whenever a new worktree appears. Watching: \(cfg.roots.joined(separator: ", "))"
+        out.append(isInstalled ? "Running every six hours, and whenever a new worktree appears. Watching: \(cfg.roots.joined(separator: ", "))"
                                : "Not running on its own yet. Run `headroom disk install`.")
         let trees = s.repos.reduce(0) { $0 + $1.worktrees }
         if trees > 0 { out.append("\(trees) agent worktrees. Headroom never deletes them: remove finished ones in the Claude app under Settings > System > Storage.") }

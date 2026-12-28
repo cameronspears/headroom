@@ -145,10 +145,13 @@ final class Model {
     }
 
     private func updateMenuLabel(_ s: MemoryStatus) {
-        let label = MenuLabel(health: Health(status: s, reserve: reserveBytes, swapping: swapping), free: formatBytes(s.availableBytes))
+        let label = MenuLabel(health: Health(status: s, reserve: reserveBytes, swapping: swapping), free: formatBytes(s.availableBytes), cpu: !cpuAlerts.isEmpty)
         if label != menuLabel { menuLabel = label }
     }
 
+    @ObservationIgnored private let performance = Performance()
+    @ObservationIgnored private var cpuWatch = CPUWatch()
+    private(set) var cpuAlerts: [CPUWatch.Alert] = []
     @ObservationIgnored private var ticks = 0
     private func tick() {
         ticks += 1
@@ -199,6 +202,22 @@ final class Model {
         self.batches = batches
         swapping = fresh.status.swapouts > report.status.swapouts + 64
         report = fresh
+        if governor != nil { performance.record(fresh) }
+        if let alerts = cpuWatch.update(at: Date().timeIntervalSince1970, samples: fresh.groups.flatMap { group in
+            group.members.map { member in
+                let p = member.proc
+                let owner = member.session ?? group.title
+                return CPUWatch.Sample(pid: p.pid, started: p.started, nanos: p.cpuNanos,
+                                       name: owner == p.name ? owner : "\(owner) · \(p.name)")
+            }
+        }) {
+            cpuAlerts = alerts
+            let new = alerts.filter(\.isNew)
+            if let first = new.first {
+                let extra = new.count > 1 ? " and \(new.count - 1) more" : ""
+                notify("Sustained CPU use", "\(first.name) (PID \(first.id))\(extra) used at least 80% of one core for 5 minutes. Check progress in Activity Monitor.")
+            }
+        }
         if governor == nil { updateMenuLabel(fresh.status) }
         // Idle means under 0.2 s of CPU since a moment at least 10 minutes ago. Comparing with the last look instead
         // judged a few seconds, or a few milliseconds when two looks came together, and busy dev servers looked idle.

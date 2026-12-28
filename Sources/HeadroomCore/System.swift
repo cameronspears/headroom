@@ -143,6 +143,7 @@ public struct Proc: Codable, Identifiable {
     public let cwd: String?
     /// "Memory" as Activity Monitor shows it: the pages this process is really responsible for.
     public let footprint: UInt64
+    public let bytesRead, bytesWritten, logicalWrites: UInt64?
     public let cpuNanos: UInt64
     public let started: Date
     public var id: Int32 { pid }
@@ -164,6 +165,9 @@ public struct Proc: Codable, Identifiable {
         cwd = facts.isDev ? Proc.workingDirectory(pid) : nil
         let usage = Proc.usage(pid)
         footprint = usage?.ri_phys_footprint ?? 0
+        bytesRead = usage?.ri_diskio_bytesread
+        bytesWritten = usage?.ri_diskio_byteswritten
+        logicalWrites = usage?.ri_logical_writes
         cpuNanos = usage.map { machToNanos($0.ri_user_time + $0.ri_system_time) } ?? 0
     }
 

@@ -13,6 +13,9 @@ OLD=/Applications/Headroom.app/Contents/MacOS/Headroom
 pkill -TERM -f "^$OLD" 2>/dev/null && sleep 1 || true
 rm -rf /Applications/Headroom.app && mv "$NEW" /Applications/Headroom.app
 /Applications/Headroom.app/Contents/MacOS/Headroom --install
+if [ -f "$HOME/Library/LaunchAgents/dev.headroom.disk.plist" ]; then
+  /Applications/Headroom.app/Contents/Resources/bin/headroom disk install
+fi
 echo
-echo "Headroom is installed and running. It holds back crowds of agent jobs; turn that off in Settings to only watch. To connect it to Claude Code:"
+echo "Headroom is installed and running. It holds back crowds of agent jobs; turn that off in Settings to only watch. To connect it to Codex, Claude Code, or Antigravity, run"
 echo "  /Applications/Headroom.app/Contents/Resources/bin/headroom hook install"

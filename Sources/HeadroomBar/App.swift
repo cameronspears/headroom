@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-struct MenuLabel: Equatable { let health: Health; let free: String }
+struct MenuLabel: Equatable { let health: Health; let free: String; var cpu = false }
 
 /// The one-line answer to "is my Mac OK?". Each state has its own word, icon shape and color.
 enum Health {
@@ -447,8 +447,15 @@ struct AgentJobs: View {
                         .font(.ui(Theme.Size.caption)).foregroundStyle(Theme.inkMuted)
                 }
             }
+            ForEach(model.cpuAlerts.prefix(3)) { alert in
+                Row(title: alert.name, detail: "PID \(alert.id) · \(alert.minutes) min", value: "\(alert.percent)% CPU")
+                    .foregroundStyle(Theme.warning)
+            }
             if model.report.codexBytes > 0 {
                 Row(title: "Codex", detail: "service", value: formatBytes(model.report.codexBytes))
+            }
+            ForEach(model.report.antigravityChats.prefix(5)) { chat in
+                Row(title: chat.name, detail: chat.running ? "running" : "active", value: "Antigravity")
             }
         }
     }

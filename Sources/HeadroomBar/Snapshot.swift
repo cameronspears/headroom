@@ -40,6 +40,7 @@ private func loadDemo(into model: Model) {
       },
       "groups": [],
       "sessions": [],
+      "antigravityChats": [],
       "leftovers": [
         {
           "root": {

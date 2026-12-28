@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// Turns raw processes into things a person recognises. All the "what is this?" knowledge lives here.
 enum Classify {
@@ -11,6 +12,31 @@ enum Classify {
 
     static func isCodex(_ path: String) -> Bool {
         (path as NSString).lastPathComponent == "codex"
+    }
+
+    // Attribution only. Never make browser helpers eligible for pausing or cleanup.
+    static func testBrowserIDs(_ procs: [Proc]) -> Set<Int32> {
+        var ids = Set<Int32>()
+        for p in procs where p.path.hasSuffix("/Google Chrome") || p.path.hasSuffix("/Chromium") {
+            let args = Proc.arguments(p.pid)
+            if isTestBrowser(args) { ids.insert(p.pid) }
+        }
+        guard !ids.isEmpty else { return [] }
+        let children = Dictionary(grouping: procs, by: \.ppid)
+        var queue = Array(ids)
+        while let pid = queue.popLast() {
+            for child in children[pid] ?? [] where ids.insert(child.pid).inserted { queue.append(child.pid) }
+        }
+        return ids
+    }
+
+    static func isTestBrowser(_ args: [String]) -> Bool {
+        guard args.contains(where: { $0 == "--remote-debugging-pipe" || $0.hasPrefix("--remote-debugging-port=") }) else { return false }
+        return args.contains { arg in
+            guard arg.hasPrefix("--user-data-dir=") else { return false }
+            let path = String(arg.dropFirst("--user-data-dir=".count))
+            return ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains { path.hasPrefix($0) }
+        }
     }
 
     static let home = NSHomeDirectory()
@@ -135,8 +161,46 @@ enum Classify {
         return latest
     }
 
+    /// Active top-level Antigravity conversations, read from ~/.gemini/antigravity/conversation_summaries.db.
+    static func antigravityChats(_ procs: [Proc]) -> [AntigravityChat] {
+        guard procs.contains(where: { $0.path.contains("/Antigravity.app/Contents/Resources/bin/language_server") }) else { return [] }
+        let path = home + "/.gemini/antigravity/conversation_summaries.db"
+        guard FileManager.default.fileExists(atPath: path) else { return [] }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 50)
+        let sql = """
+            SELECT conversation_id, title, status
+            FROM conversation_summaries
+            WHERE killed = 0 AND parent_conversation_id = ''
+              AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)
+            ORDER BY last_modified_time DESC
+            LIMIT 10
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var out: [AntigravityChat] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+            guard !id.isEmpty else { continue }
+            let rawTitle = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
+            out.append(AntigravityChat(id: id, name: title.isEmpty ? "Untitled chat" : title,
+                                       running: status == "CASCADE_RUN_STATUS_RUNNING"))
+        }
+        return out
+    }
+
     static func projectName(_ root: String) -> String {
-        root.contains("scratch-workspaces") ? "Claude scratch folder" : (root as NSString).lastPathComponent
+        if root.contains("scratch-workspaces") { return "Claude scratch folder" }
+        if root.contains("/.gemini/antigravity/") { return "Antigravity scratch folder" }
+        return (root as NSString).lastPathComponent
     }
 
     /// A human name for what the process is doing, read from its command line.
@@ -144,9 +208,9 @@ enum Classify {
         if ["zsh", "bash", "sh", "fish", "login"].contains(name) { return "Shell" }
         let cmd = ([path] + args).joined(separator: " ").lowercased()
         let rules: [(String, String)] = [
+            ("/claude-code", "Claude Code session"),
             ("/antigravity.app/contents/resources/bin/language_server", "Antigravity session"),
             ("/.gemini/antigravity/bin/", "Antigravity session"),
-            ("/claude-code", "Claude Code session"),
             ("next dev", "Next.js dev server"), ("next-server", "Next.js dev server"), ("next/dist", "Next.js"),
             ("vitest", "Test runner (Vitest)"), ("vite", "Vite dev server"), ("astro dev", "Astro dev server"), ("expo start", "Expo"),
             ("tsserver", "TypeScript checker"), ("typescript-language-server", "TypeScript checker"),

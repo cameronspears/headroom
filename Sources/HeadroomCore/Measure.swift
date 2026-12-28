@@ -126,17 +126,23 @@ final class EpisodeRecorder {
     /// Totals, not just the biggest, because a crowd of 48 modest copies never shows up in a top 8.
     static func whoUses(_ agentPids: Set<Int32>) -> [String: Any] {
         let procs = Proc.snapshot()
-        var mb: [String: UInt64] = ["agent_work_mb": 0, "sessions_mb": 0, "claude_app_mb": 0, "other_mb": 0]
+        let browsers = Classify.testBrowserIDs(procs)
+        var mb: [String: UInt64] = ["test_browser_mb": 0, "codex_mb": 0, "agent_work_mb": 0, "sessions_mb": 0, "claude_app_mb": 0, "antigravity_app_mb": 0, "other_mb": 0]
         for p in procs {
             let cmd = p.path + " " + (p.args.first ?? "")
-            let kind = agentPids.contains(p.pid) ? "agent_work_mb"
-                : Governor.agentMarkers.contains(where: cmd.contains) || (p.path as NSString).lastPathComponent == "claude" ? "sessions_mb"
-                : p.facts.appName == "Claude" ? "claude_app_mb" : "other_mb"
+            let exe = (p.path as NSString).lastPathComponent
+            let kind = browsers.contains(p.pid) ? "test_browser_mb"
+                : Classify.isCodex(p.path) ? "codex_mb"
+                : agentPids.contains(p.pid) ? "agent_work_mb"
+                : Governor.agentMarkers.contains(where: cmd.contains) || exe == "claude" || exe == "agy" ? "sessions_mb"
+                : p.facts.appName == "Claude" ? "claude_app_mb"
+                : p.facts.appName == "Antigravity" ? "antigravity_app_mb"
+                : "other_mb"
             mb[kind]! += p.footprint >> 20
         }
         var out: [String: Any] = mb.mapValues { Int($0) }
         out["top"] = procs.sorted { $0.footprint > $1.footprint }.prefix(8).map {
-            ["name": $0.facts.appName ?? $0.name, "mb": Int($0.footprint >> 20), "agent": agentPids.contains($0.pid)]
+            ["name": browsers.contains($0.pid) ? "Test browser" : $0.facts.appName ?? $0.name, "mb": Int($0.footprint >> 20), "agent": agentPids.contains($0.pid)]
         }
         // The 3 heaviest Claude chats by name, so the report can say which ones to close. Stays on this Mac.
         out["chats"] = Report(status: .read(), procs: procs).sessions.prefix(3).map { ["name": $0.name, "mb": Int($0.bytes >> 20)] }

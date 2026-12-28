@@ -55,12 +55,21 @@ public struct Leftover: Codable, Identifiable {
     public var isCodexHelper: Bool { CodexHelper.plugin(root.proc) != nil }
 }
 
+/// An active Antigravity conversation (all conversations share one language_server process).
+public struct AntigravityChat: Codable, Identifiable {
+    public let id: String
+    public let name: String
+    public let running: Bool
+}
+
 public struct Report: Codable {
     public let status: MemoryStatus
     public let groups: [Group]
     public let leftovers: [Leftover]
     /// Claude chats by memory held, biggest first.
     public let sessions: [SessionUse]
+    /// Active Antigravity chats currently running.
+    public let antigravityChats: [AntigravityChat]
 
     /// Only a real "no such file" counts as deleted: a folder we may not look into, or one on a slow disk, is not.
     static func gone(_ path: String) -> Bool {
@@ -98,6 +107,7 @@ public struct Report: Codable {
             return result
         }
 
+        let browsers = Classify.testBrowserIDs(procs)
         let chats = Classify.chats(byPid)
         var sessionCache: [Int32: Int32?] = [:]
         func session(_ p: Proc, _ depth: Int = 0) -> Int32? { // the pid of the chat that started it
@@ -115,7 +125,9 @@ public struct Report: Codable {
             let member = Member(proc: p, label: Classify.label(p), session: chat.flatMap { chats[$0]?.name })
             if let c = chat { perSession[c, default: (0, 0)].0 += p.footprint; perSession[c]!.1 += 1 }
             let key: String, kind: Group.Kind, title: String, path: String?
-            if Classify.isCodex(p.path) {
+            if browsers.contains(p.pid) {
+                (key, kind, title, path) = ("a:test-browser", .app, "Test browsers", nil)
+            } else if Classify.isCodex(p.path) {
                 (key, kind, title, path) = ("a:codex-service", .app, "Codex service", nil)
             } else if let slug = CodexHelper.plugin(p) {
                 (key, kind, title, path) = (CodexHelper.prefix + slug, .app, CodexHelper.title(slug), nil)
@@ -140,6 +152,8 @@ public struct Report: Codable {
                               finishedSince: c.reopens && use.1 == 1 ? c.idleSince : nil)
         }
         .sorted { $0.bytes > $1.bytes }
+
+        antigravityChats = Classify.antigravityChats(procs)
 
         var found: [Leftover] = []
         for p in procs where !Classify.isAppBundled(p) && Classify.isDevRuntime(p) {
