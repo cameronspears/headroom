@@ -17,6 +17,7 @@ enum Theme {
     enum Face: String {
         case regular = "SpearsSans-Regular"
         case medium = "SpearsSans-Medium"
+        case heading = "SpearsSansHeading-Medium"
         case semibold = "SpearsSans-SemiBold"
     }
 

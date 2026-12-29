@@ -207,8 +207,8 @@ struct MemoryMap: View {
                 HStack(spacing: Theme.Space.s2) {
                     HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s2) {
                         Text(free)
-                            .font(.ui(Theme.Size.hero, .medium))
-                            .tracking(-1.1)
+                            .font(.ui(Theme.Size.hero, .heading))
+                            .tracking(-Theme.Size.hero / 64)
                         Text(capacity)
                             .font(.ui(Theme.Size.small))
                             .foregroundStyle(Theme.inkMuted)
@@ -714,7 +714,7 @@ struct PrimaryButton: ButtonStyle {
             .frame(minHeight: 30)
             .background(Theme.ink, in: Capsule())
             .opacity(!enabled ? 0.6 : configuration.isPressed ? 0.8 : 1)
-            .offset(y: configuration.isPressed && !reduceMotion ? 1 : 0)
+            .offset(y: configuration.isPressed && !reduceMotion ? 2 : 0)
             .animation(Theme.motionMicro(reduceMotion), value: configuration.isPressed)
     }
 }
