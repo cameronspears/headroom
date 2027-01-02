@@ -406,7 +406,10 @@ public final class Governor {
             }
         }
         profiles.saveIfNeeded()
-        crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
+        // Most ticks expire nothing. Avoid rebuilding every finished crowd's dictionary.
+        if crowdPeaks.values.contains(where: { now.timeIntervalSince($0.seen) >= 600 }) {
+            crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
+        }
         if scans % 600 == 0 {
             recentPeaks = recentPeaks.filter { now.timeIntervalSince($0.value.seen) < 3600 }
             bursts = bursts.filter { now.timeIntervalSince1970 - $0.value.last < 3600 }
@@ -541,6 +544,13 @@ public final class Governor {
         // left -1.5 GB of "room" with 3.5 GB truly free, so every crowd ran one copy at a time.
         if squeezeLog.last.map({ now.timeIntervalSince($0.at) >= 1 }) ?? true { squeezeLog.append((now, status.squeezedBytes)) }
         squeezeLog.removeAll { now.timeIntervalSince($0.at) > 60 }
+        // Even without admissions, siblings must teach future estimates and vanished
+        // crowds must lose their progress clocks. Keep spike, swap and squeeze tracking above.
+        let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
+        lastProgress = lastProgress.filter { members[$0.key] != nil }
+        for (_, copies) in members where copies.count > 1 { for j in copies where !j.inCrowd { jobs[j.pid]?.inCrowd = true } }
+        let waiting = crowdJobs.filter { !$0.seen || $0.state == .paused }
+        guard !waiting.isEmpty else { return }
         let base = squeezeLog.first?.bytes ?? status.squeezedBytes
         let squeezed = status.squeezedBytes > base ? status.squeezedBytes - base : 0
         let reserved = Self.testBudget == nil ? Int64(Runner.reservedByOthers()) : 0
@@ -549,9 +559,9 @@ public final class Governor {
         if let test = Self.testBudget { room = test - jobs.values.filter { $0.ppid == scope || jobs[$0.ppid] == nil }.reduce(0) { $0 + Int64($1.tree) } }
         else { room = Self.plannable(status, squeezedSince: squeezed) - Int64(reserveBytes) - reserved }
         // Collect settled sizes once per round, even for a burst of distinct commands.
-        var peaks = crowdPeaks
+        var peaks: [String: CrowdPeaks] = [:]
         for j in crowdJobs where j.state == .running && settled(j, now: now) {
-            peaks[j.crowd!, default: CrowdPeaks()].include(j, now: now)
+            peaks[j.crowd!, default: crowdPeaks[j.crowd!] ?? CrowdPeaks()].include(j, now: now)
         }
         let spike = MemorySpike.active(at: Date())
         let canRefine = status.pressure == .normal && now >= brakeUntil && !spike
@@ -571,7 +581,7 @@ public final class Governor {
                 let size = Int64(max(recent, profiles.peak(j.signature) ?? 0)) * 6 / 5
                 if size < Self.tinyBytes { own = size }
             }
-            let c = own ?? cost(j, peers: peaks[j.crowd!], now: now, canRefine: canRefine)
+            let c = own ?? cost(j, peers: peaks[j.crowd!] ?? crowdPeaks[j.crowd!], now: now, canRefine: canRefine)
             costs[key] = c
             return c
         }
@@ -581,9 +591,6 @@ public final class Governor {
         for j in crowdJobs where j.seen && j.state == .running {
             room -= max(need(j), Int64(max(0, j.treeGrowthPerSec) * 2))
         }
-        let members = Dictionary(grouping: crowdJobs, by: { $0.crowd! })
-        lastProgress = lastProgress.filter { members[$0.key] != nil }
-        for (_, copies) in members where copies.count > 1 { for j in copies where !j.inCrowd { jobs[j.pid]?.inCrowd = true } }
         // How many copies of each crowd are running now; kept current as copies are let in or held below.
         var runningIn = members.mapValues { $0.filter { $0.seen && $0.state == .running }.count }
         func othersRunning(_ j: Job) -> Bool { runningIn[j.crowd!]! - (j.seen && j.state == .running ? 1 : 0) > 0 }
@@ -595,7 +602,7 @@ public final class Governor {
         // Newcomers and waiting copies, oldest first. A copy starts if it fits, or if its crowd has
         // nothing else running (so every crowd always moves and nothing waits forever).
         let braking = now < brakeUntil
-        for j in crowdJobs.filter({ !$0.seen || $0.state == .paused }).sorted(by: { $0.started < $1.started }) {
+        for j in waiting.sorted(by: { $0.started < $1.started }) {
             // A copy caught the instant it forked is still a copy of its parent: holding it then freezes it before it
             // becomes its program, so it can never show what it is. Under load most of a 24-copy swarm was caught that
             // way, counted as a second, unknown crowd, and the two halves together overshot the limit by 50%; known-tiny
