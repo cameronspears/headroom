@@ -22,7 +22,9 @@ func hookNote(command: String, status: MemoryStatus) -> String? {
     // A bare interpreter name ("node", "python") covers every script it runs, so its learned size says
     // nothing about this command. Only specific programs or scripts get a size note.
     // One note per program however it's capitalised (the watcher learns `Blender`, a batch learns `blender`): the biggest.
-    let ran = Set(Runner.programs(command).map { $0.lowercased() })
+    let steps = Runner.programs(command)
+    var ran = Set(steps.map { $0.lowercased() })
+    if let group = Runner.groupName(steps) { ran.insert(group.lowercased()) }
     func mentioned(_ signature: String) -> Bool { ran.contains(signature.lowercased()) }
     let heavy = Dictionary(grouping: Profiles.heavyList().filter { mentioned($0.signature) }, by: { $0.signature.lowercased() }).values.compactMap { $0.max { $0.peak < $1.peak } }.sorted { $0.peak > $1.peak }
     var lines: [String] = []

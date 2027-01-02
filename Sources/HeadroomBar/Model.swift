@@ -115,12 +115,15 @@ final class Model {
         Self.every(0.1) { [weak self] in self?.govern() }
         // Never leave a job frozen: let everything go on quit, logout, or kill.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.governor?.resumeAll(reason: "Headroom quit") }
+            MainActor.assumeIsolated {
+                self?.governor?.resumeAll(reason: "Headroom quit")
+                self?.governor?.profiles.finishSaving()
+            }
         }
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            src.setEventHandler { governor.resumeAll(reason: "Headroom quit"); exit(0) }
+            src.setEventHandler { governor.resumeAll(reason: "Headroom quit"); governor.profiles.finishSaving(); exit(0) }
             src.resume(); signalSources.append(src)
         }
     }

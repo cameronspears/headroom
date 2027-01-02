@@ -183,6 +183,10 @@ Headroom is designed to be boringly safe to leave running all day:
 
 ## Proof & benchmarks
 
+When a batch command runs several programs, Headroom learns their combined memory use separately. It still checks each known program’s estimate. [See the attribution test and legacy profile behavior](bench/monitor.md#compound-command-attribution).
+
+For [watcher CPU measurements and recovery checks](bench/monitor.md), use `python3 bench/monitor.py /path/to/baseline .`. The comparison runs in private state and removes priority changes from both test builds.
+
 To compare two release builds, run [the wait test](bench/prove-waits.py) with the older one first.
 
 ```sh
