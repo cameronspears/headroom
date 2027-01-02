@@ -27,26 +27,22 @@ public final class Profiles {
     public static let worthLearning: UInt64 = 32 << 20
     static func keep(_ e: Entry) -> Bool { e.peak >= worthLearning || e.speed != nil }
 
-    private var entries: [String: Entry] {
-        didSet { byLowercase = Self.index(entries) }
-    }
-    /// Names match whatever the capitals: a batch typed as `blender` must find what the watcher learned as `Blender`.
-    /// It missed, ran 5 Blender bakes at once as an unknown job, and the Mac wrote 20.8 GB to swap in 3 minutes.
-    private var byLowercase: [String: String] = [:]
-    private static func index(_ e: [String: Entry]) -> [String: String] {
-        var out: [String: String] = [:]
-        for (k, v) in e { let l = k.lowercased(); if out[l].map({ e[$0]!.peak < v.peak }) ?? true { out[l] = k } }
-        return out
-    }
+    private var entries: [String: Entry]
+    // Keep spellings, not a previously winning peak. A smaller measurement can change
+    // the winner without changing the names. Exact spelling always wins.
+    private var byLowercase: [String: [String]]
     private func entry(_ signature: String) -> Entry? {
-        entries[signature] ?? byLowercase[signature.lowercased()].flatMap { entries[$0] }
+        if let exact = entries[signature] { return exact }
+        guard let names = byLowercase[signature.lowercased()] else { return nil }
+        if names.count == 1 { return entries[names[0]] }
+        return names.compactMap { entries[$0] }.max { $0.peak < $1.peak }
     }
     private let file = Governor.stateDir.appendingPathComponent("profiles.json")
     private let lockFile = Governor.stateDir.appendingPathComponent("profiles.lock")
 
     public init() {
         entries = Self.read(file)
-        byLowercase = Self.index(entries)
+        byLowercase = Dictionary(grouping: entries.keys) { $0.lowercased() }
     }
 
     static let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
@@ -154,10 +150,19 @@ public final class Profiles {
     /// Applies a change now, and again at save time to whatever is on disk then. Saving this process's copy of an
     /// entry instead overwrote what others had learned since: the watcher recording a size wiped a batch's speeds.
     private func change(_ signature: String, _ apply: @escaping (inout Entry?) -> Void) {
-        apply(&entries[signature])
+        update(signature, apply)
         pending.append((signature, apply))
     }
-    private var pending: [(String, (inout Entry?) -> Void)] = []
+
+    private func update(_ signature: String, _ apply: (inout Entry?) -> Void) {
+        let new = entries[signature] == nil
+        apply(&entries[signature])
+        if new, entries[signature] != nil {
+            byLowercase[signature.lowercased(), default: []].append(signature)
+        }
+    }
+    private typealias Change = (String, (inout Entry?) -> Void)
+    private var pending: [Change] = []
 
     /// History lines are written off the caller's thread: the watcher's tick must not wait on the disk
     /// (a late tick sees crowd copies too old to hold).
@@ -177,36 +182,85 @@ public final class Profiles {
     }
 
     private var savedAt = Date.distantPast
-    /// Saves now, waiting up to 2 seconds for another writer.
-    public func flush() { savedAt = .distantPast; saveIfNeeded(wait: 2); historyQueue.sync {} }
+    // Only the owner accesses entries and pending. A worker gets an immutable prefix of
+    // the replay log and publishes its result through the group, even on lock failure.
+    private final class Save {
+        let done = DispatchGroup()
+        let count: Int
+        var result: [String: Entry]?
+        var completed = Date.distantPast
+        init(count: Int) { self.count = count }
+    }
+    private var saving: Save?
 
-    /// Replays what this process learned onto whatever others wrote, under a lock, then adopts everyone's learning.
-    /// Never waits for the lock unless asked: the watcher saves from its tick, and a batch stopped with Ctrl-Z while
-    /// holding the lock had stopped every tick, so no waiting copy was let go.
-    public func saveIfNeeded(wait: Double = 0) {
+    /// The governor shares a thread with fork notifications and pressure events.
+    /// Never make those wait for a profile read, merge, encode or atomic rename.
+    func saveFromTick() {
+        if let saving, saving.done.wait(timeout: .now()) != .success { return }
+        finishSaving()
         guard !pending.isEmpty, Date().timeIntervalSince(savedAt) > 10 else { return }
+        let save = Save(count: pending.count)
+        saving = save
+        DispatchQueue.global(qos: .utility).async(group: save.done) { [pending, file, lockFile] in
+            save.result = Self.merge(pending, file: file, lockFile: lockFile, wait: 0)
+            save.completed = Date()
+        }
+    }
+
+    /// On quit, call after resuming stopped jobs. No additional write is started.
+    public func finishSaving() {
+        guard let save = saving else { return }
+        save.done.wait()
+        saving = nil
+        guard let result = save.result else { return } // retry the entire log on failure
+        adopt(result, count: save.count, at: save.completed)
+    }
+
+    private func adopt(_ merged: [String: Entry], count: Int, at: Date) {
+        entries = merged
+        byLowercase = Dictionary(grouping: entries.keys) { $0.lowercased() }
+        pending.removeFirst(count)
+        // Preserve learning that arrived during the write, without repeating history events.
+        for (key, apply) in pending { update(key, apply) }
+        savedAt = at
+    }
+
+    public func flush() {
+        finishSaving()
+        savedAt = .distantPast
+        saveIfNeeded(wait: 2)
+        historyQueue.sync {}
+    }
+
+    /// Batches still save synchronously and immediately adopt other writers' learning.
+    public func saveIfNeeded(wait: Double = 0) {
+        finishSaving()
+        guard !pending.isEmpty, Date().timeIntervalSince(savedAt) > 10,
+              let merged = Self.merge(pending, file: file, lockFile: lockFile, wait: wait) else { return }
+        adopt(merged, count: pending.count, at: Date())
+    }
+
+    private static func merge(_ pending: [Change], file: URL, lockFile: URL, wait: Double) -> [String: Entry]? {
         let fd = open(lockFile.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
         let deadline = Date().addingTimeInterval(wait)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            guard Date() < deadline else { return }
+            guard Date() < deadline else { return nil }
             usleep(20_000)
         }
         defer { flock(fd, LOCK_UN) }
         var merged = Self.read(file, setAside: true).filter { Self.keep($0.value) }
         for (key, apply) in pending { apply(&merged[key]) }
-        guard (try? JSONEncoder().encode(merged).write(to: file, options: .atomic)) != nil else { return }
-        entries = merged
-        pending.removeAll()
-        savedAt = Date()
-        writeHeavyList()
+        guard (try? JSONEncoder().encode(merged).write(to: file, options: .atomic)) != nil else { return nil }
+        writeHeavyList(merged)
+        return merged
     }
 
     /// Kinds of job big enough for the hook to mention, worked out once per save instead of on every agent command.
     static let heavyListFile = "heavy.tsv"
     public static let hookBytes: UInt64 = 500 << 20
-    private func writeHeavyList() {
+    private static func writeHeavyList(_ entries: [String: Entry]) {
         let lines = entries.filter { $0.value.peak >= Self.hookBytes && Governor.isJobName($0.key) && !Governor.isGenericName($0.key) }
             .map { "\($0.value.peak)\t\($0.key)\n" }.sorted().joined()
         try? Data(lines.utf8).write(to: Governor.stateDir.appendingPathComponent(Self.heavyListFile), options: .atomic)
@@ -219,7 +273,7 @@ public final class Profiles {
         let fresh = (FastPath.modified(list) ?? 0) >= (FastPath.modified(FastPath.stateDir + "/profiles.json") ?? 0)
         guard fresh, let text = FastPath.read(list) else {
             let p = Profiles()
-            p.writeHeavyList()
+            writeHeavyList(p.entries)
             return p.all.filter { $0.peak >= hookBytes && Governor.isJobName($0.signature) && !Governor.isGenericName($0.signature) }.map { ($0.signature, $0.peak) }
         }
         return text.split(separator: "\n").compactMap { line in

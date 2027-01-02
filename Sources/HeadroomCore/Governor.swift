@@ -405,7 +405,7 @@ public final class Governor {
                     "waited_s": Int(old.waitSeconds), "lived_s": Int(now.timeIntervalSince1970 - old.started), "v": 2])
             }
         }
-        profiles.saveIfNeeded()
+        profiles.saveFromTick()
         // Most ticks expire nothing. Avoid rebuilding every finished crowd's dictionary.
         if crowdPeaks.values.contains(where: { now.timeIntervalSince($0.seen) >= 600 }) {
             crowdPeaks = crowdPeaks.filter { now.timeIntervalSince($0.value.seen) < 600 }
