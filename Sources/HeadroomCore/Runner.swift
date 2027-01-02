@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -28,6 +29,7 @@ public final class Runner {
 
     let commands: [String]
     let signatures: [String]
+    private let groups: [String: [String]]
     let maxParallel: Int?
     /// Only an explicit time limit may interrupt an active job.
     let timeout: Double?
@@ -77,7 +79,14 @@ public final class Runner {
         self.commands = commands
         let profiles = Profiles()
         self.profiles = profiles
-        signatures = commands.map { Runner.signature($0, peak: profiles.peak) }
+        var groups: [String: [String]] = [:]
+        signatures = commands.map { command in
+            let steps = Runner.programs(command)
+            guard let group = Runner.groupName(steps) else { return steps.first ?? "job" }
+            groups[group] = steps
+            return group
+        }
+        self.groups = groups
         self.maxParallel = maxParallel
         mainSignature = Dictionary(grouping: signatures, by: { $0 }).max { $0.value.count < $1.value.count }?.key ?? "job"
         self.label = label ?? mainSignature
@@ -165,15 +174,37 @@ public final class Runner {
         for e in events.prefix(Int(max(0, n))) where e.filter == Int16(EVFILT_SIGNAL) { stopSignal = Int32(e.ident) }
     }
 
+    private static func variableStep(_ step: String) -> Bool {
+        if step == "job" || Governor.anonymousPython(step) { return true }
+        let parts = step.split(separator: " ", maxSplits: 1)
+        return parts.count == 2 && Governor.inlineFlags.contains(String(parts[1]))
+    }
+
+    // A tree measurement belongs to the entire command. Keep existing component
+    // estimates as floors, including legacy entries whose provenance is unknown.
+    func budget(_ sig: String) -> UInt64? {
+        guard let steps = groups[sig] else { return profiles.peak(sig) }
+        var estimate = profiles.peak(sig)
+        for step in steps {
+            if Self.variableStep(step) {
+                estimate = max(estimate ?? 0, UInt64(Governor.unknownCost))
+            }
+            if !Governor.anonymousPython(step), let peak = profiles.peak(step) {
+                estimate = max(estimate ?? 0, peak)
+            }
+        }
+        return estimate
+    }
+
     private func plan() -> String {
         let sig = mainSignature
         let n = commands.count
         let limitNote = timeout.map { " Each may run \(Runner.duration($0)) before it's stopped." }
             ?? ""
-        if Governor.anonymousPython(sig) {
+        if Governor.anonymousPython(sig) || groups[sig]?.contains(where: Self.variableStep) == true {
             return "\(n) job\(n == 1 ? "" : "s") (\(sig)). Running one at a time because the script can change." + limitNote
         }
-        guard let peak = profiles.peak(sig) else {
+        guard profiles.peak(sig) != nil, let peak = budget(sig) else {
             return "\(n) job\(n == 1 ? "" : "s") (\(sig)). First time: running 1 to learn how much memory it needs, then as many as fit." + limitNote
         }
         var facts = [formatBytes(peak)]
@@ -235,9 +266,7 @@ public final class Runner {
         let spike = MemorySpike.active(at: Date())
         func probe(_ i: Int) -> Bool {
             let sig = signatures[i]
-            guard Governor.isProbe(sig), (profiles.peak(sig) ?? 0) < Governor.tinyBytes else { return false }
-            // A check followed by an unknown script isn't just a check.
-            return Self.programs(commands[i]).allSatisfy(Governor.isProbe)
+            return groups[sig] == nil && Governor.isProbe(sig) && (profiles.peak(sig) ?? 0) < Governor.tinyBytes
         }
         while let first = pending.first {
             if let cap = maxParallel, running.count >= cap { break }
@@ -245,7 +274,7 @@ public final class Runner {
             // the order of explicitly serial batches and the original wait.
             var idx = first
             if maxParallel != 1, !probe(first),
-               waiting != nil || braking || spike || room < Int64(profiles.peak(signatures[first]) ?? 0),
+               waiting != nil || braking || spike || room < Int64(budget(signatures[first]) ?? 0),
                let check = pending.first(where: probe) { idx = check }
             let sig = signatures[idx]
             let quick = probe(idx)
@@ -264,6 +293,11 @@ public final class Runner {
                 measuring = inlinePeaks[commands[idx]] == nil
                 let peak = inlinePeaks[commands[idx]] ?? 0
                 need = max(Governor.unknownCost, Int64(peak))
+            } else if let steps = groups[sig] {
+                // A small known step cannot make an unmeasured chain a quick check.
+                // Stdin and anonymous scripts may change between identical-looking runs.
+                measuring = profiles.peak(sig) == nil || steps.contains(where: Self.variableStep)
+                need = max(Int64(budget(sig) ?? 0), measuring ? Governor.unknownCost : 0)
             } else if let p = profiles.peak(sig) {
                 measuring = false
                 need = Int64(p)
@@ -273,7 +307,7 @@ public final class Runner {
             }
             if measuring && learning { break }
             if !quick && !running.isEmpty && need > room { break }
-            if !measuring && Governor.needsRoom(need, room: room, pressure: status.pressure, braking: braking) {
+            if (!measuring || groups[sig] != nil) && Governor.needsRoom(need, room: room, pressure: status.pressure, braking: braking) {
                 if !running.isEmpty { break }
                 if case let .memory(since) = waiting {
                     if now.timeIntervalSince(since) < 600 { break }
@@ -525,7 +559,7 @@ public final class Runner {
     /// Memory this batch's running jobs are still expected to take. Other batches subtract it.
     private func expectedGrowth() -> UInt64 {
         running.values.reduce(0) { sum, j in
-            let est = Governor.anonymousPython(j.signature) ? j.reserved : max(j.reserved, profiles.peak(j.signature) ?? 0)
+            let est = Governor.anonymousPython(j.signature) ? j.reserved : max(j.reserved, budget(j.signature) ?? 0)
             return sum + max(est > j.footprint ? est - j.footprint : 0, UInt64(max(0, j.growthPerSec) * 2))
         }
     }
@@ -595,6 +629,16 @@ public final class Runner {
 
     // MARK: - Naming
 
+    /// Only normalized program kinds enter the key, never arguments or inline code.
+    /// A digest distinguishes long names, step boundaries, ordering and repeated steps.
+    public static func groupName(_ steps: [String]) -> String? {
+        guard steps.count > 1 else { return nil }
+        let data = Data(steps.joined(separator: "\0").lowercased().utf8)
+        let id = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let label = steps.joined(separator: " + ").prefix(64)
+        return "batch \(label) [\(id)]"
+    }
+
     /// The same name the governor uses: the program, plus the script for interpreters. For a chain of steps, the
     /// heaviest program Headroom knows, else the first real one. `cd dir && blender …` was named "cd", counted as a
     /// new tiny job, and started a 6.5 GB Blender with 100 MB free while another Blender ran. The Mac froze.
@@ -608,7 +652,7 @@ public final class Runner {
     /// The kind of job each step of a command runs, in order: `cd x && nice blender -b a.blend | tee log` is
     /// ["blender", "tee"]. Words that are only arguments (`echo blender`) are never a program.
     public static func programs(_ command: String, peak: (String) -> UInt64? = { _ in nil }) -> [String] {
-        shellSteps(command).compactMap { step -> String? in
+        shellSteps(command).flatMap { step -> [String] in
             var words = step[...]
             // FOO=bar, and wrappers with their own flags and values: `nice -n 19 blender` is blender, not "-n".
             var afterWrapper = false
@@ -623,14 +667,17 @@ public final class Runner {
                 else { break }
                 words = words.dropFirst()
             }
-            guard var first = words.first, !setup.contains(first), !first.hasPrefix("-") else { return nil }
+            guard var first = words.first, !setup.contains(first), !first.hasPrefix("-") else { return [] }
             // Runners that fetch and run a package: `npx vitest` is vitest. Named npx, every tool shared one
             // 5-second record, and a 3-minute build was stopped as hung at 2 minutes.
             let exe = (first as NSString).lastPathComponent
             if exe == "headroom", words.dropFirst().first == "run", let dash = words.firstIndex(of: "--") {
                 let rest = words.dropFirst(dash - words.startIndex + 1)
-                if rest.count == 1, let script = rest.first { return signature(script, peak: peak) }
-                if let tool = rest.first { return Governor.signature(tool, Array(rest)) }
+                if rest.count == 1, let script = rest.first { return programs(script, peak: peak) }
+                if let tool = rest.first {
+                    let name = Governor.signature(tool, Array(rest))
+                    return [Governor.isJobName(name) ? name : "job"]
+                }
             }
             // `pnpm run build` runs a script named build, not a program: it stays pnpm, like `npm run build`.
             let sub = words.dropFirst().first ?? ""
@@ -641,7 +688,7 @@ public final class Runner {
                     words = words.dropFirst()
                     if ["-p", "--package", "--with", "--from"].contains(w) { words = words.dropFirst() } // npx -p typescript tsc
                 }
-                guard let next = words.first else { return Governor.isJobName(exe) ? exe : nil }
+                guard let next = words.first else { return Governor.isJobName(exe) ? [exe] : ["job"] }
                 first = next
             }
             // A shell running a one-liner is named by what the one-liner runs.
@@ -650,12 +697,12 @@ public final class Runner {
                 var rest = words.dropFirst()
                 while let w = rest.first, w.hasPrefix("-"), !w.hasPrefix("--"), !w.contains("c") { rest = rest.dropFirst() }
                 if let w = rest.first, w.hasPrefix("-"), !w.hasPrefix("--"), w.contains("c"), let script = rest.dropFirst().first {
-                    let inner = signature(script, peak: peak)
-                    if inner != "job" { return inner }
+                    let inner = programs(script, peak: peak)
+                    if !inner.isEmpty { return inner }
                 }
             }
             let sig = Governor.signature(first, Array(words))
-            return Governor.isJobName(sig) ? sig : nil
+            return Governor.isJobName(sig) ? [sig] : ["job"]
         }
     }
 
@@ -668,14 +715,21 @@ public final class Runner {
         // splits the step at its & nor leaves a stray "2" or "1" behind.
         func endWord() { if inWord { if target { target = false } else { words.append(word) } }; word = ""; inWord = false }
         func endStep() { endWord(); target = false; if !words.isEmpty { steps.append(words) }; words = [] }
-        // A command substitution, `$(…)` or backticks, runs to fill in a word: `JOBS=$(sysctl -n hw.ncpu) make` is make,
-        // and was named sysctl. Its steps are dropped and the word around it carries on (`-j$(nproc)` stays one word).
-        var subs: [(steps: Int, words: [String], word: String, inWord: Bool, tick: Bool)] = [], parens: [Bool] = []
-        func open(tick: Bool) { subs.append((steps.count, words, word, inWord, tick)); words = []; word = ""; inWord = false }
+        // Substitutions share the measured process tree. Keep the outer command
+        // first for display, and restore its word, quote and redirect after each one.
+        var substitutions: [[String]] = []
+        var subs: [(steps: Int, words: [String], word: String, quote: Character?, target: Bool, tick: Bool)] = []
+        var parens: [Bool] = []
+        func open(tick: Bool) {
+            subs.append((steps.count, words, word, quote, target, tick))
+            words = []; word = ""; inWord = false; quote = nil; target = false
+        }
         func close() {
             endStep()
             let s = subs.removeLast()
-            steps.removeSubrange(s.steps...); words = s.words; word = s.word + "$"; inWord = true
+            substitutions.append(contentsOf: steps[s.steps...])
+            steps.removeSubrange(s.steps...)
+            words = s.words; word = s.word + "$"; inWord = true; quote = s.quote; target = s.target
         }
         let chars = Array(command)
         var i = 0
@@ -683,6 +737,15 @@ public final class Runner {
             let c = chars[i]
             i += 1
             if escaped { word.append(c); inWord = true; escaped = false; continue }
+            if quote == nil || quote == "\"" {
+                if c == "$", i < chars.count, chars[i] == "(" {
+                    i += 1; open(tick: false); parens.append(true); continue
+                }
+                if c == "`" {
+                    if subs.last?.tick == true { close() } else { open(tick: true) }
+                    continue
+                }
+            }
             if let q = quote {
                 if c == q { quote = nil } else if c == "\\", q == "\"" { escaped = true } else { word.append(c) }
                 continue
@@ -696,17 +759,15 @@ public final class Runner {
                 if inWord, word.allSatisfy(\.isNumber) { word = ""; inWord = false } else { endWord() } // 2> names a file descriptor
                 while i < chars.count, "<>&|".contains(chars[i]) { i += 1 } // >>, >&, &>, >|, <<
                 target = true
-            case "(" where word.hasSuffix("$"): word.removeLast(); open(tick: false); parens.append(true)
             case "(": endStep(); parens.append(false)
             case ")": if parens.popLast() == true, !subs.isEmpty { close() } else { endStep() }
-            case "`": if subs.last?.tick == true { close() } else { open(tick: true) }
             case ";", "&", "|", "\n": endStep()
             default: word.append(c); inWord = true
             }
         }
         while !subs.isEmpty { close() }   // an unclosed one
         endStep()
-        return steps
+        return steps + substitutions
     }
     /// Words that run the next one: wrappers, and the shell's own `if`, `while`, `do`… (`while true; do node x; done`).
     private static let wrappers: Set<String> = ["nohup", "time", "exec", "env", "nice", "caffeinate", "sudo", "command",

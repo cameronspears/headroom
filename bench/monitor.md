@@ -77,3 +77,31 @@ Two pairs of private scoped trials with /usr/bin/head reading one line from a pi
 ### Final combined branch recheck
 
 The earlier six-run table covers the governor-only change. A fresh three-pair comparison of both changes against ef9b803 found 11 live jobs throughout. Median per-run mean CPU was 0.803 → 0.639 ms/tick for discovered work, 0.083 → 0.044 for fixed running workers and 0.087 → 0.080 for fixed workers with four waiting. Full scans of synthetic jobs again varied with unrelated churn. Empty was 0.530 → 0.524, four waiting 1.130 → 0.996 and all running 0.693 → 0.888 ms. The last case reversed direction compared with the earlier run. These scan cases do not justify a universal speedup claim.
+
+## Compound command attribution
+
+The runner starts a shell for each input line and samples its descendants by parent PID. The earlier runner labeled this combined peak, CPU, duration and speed with the heaviest known program on the line, falling back to the first program. In a private release run of `head -c 1 input && python3 worker.py`, a 40 MiB allocation in the second step recorded 48,218,712 bytes against head. In `python3 worker.py | head -1` a prior 4 MiB estimate for head was enough to win over the unknown producer and receive a 49,087,280 byte peak. Nested shell commands and quoted and unquoted command substitutions reproduced the issue too. This demonstrates a mechanism. The old 3.4 GB record does not identify the original command.
+
+For recognized multi-program commands, Headroom now records the tree measurement under an ordered group of normalized program kinds. The key includes a short digest of those names so that long labels and repeated kinds remain distinct. The hook checks the group and its members. Individual peaks remain admission floors. A first-time group reserves at least the unknown-job budget and joins the measurement queue even if it starts with a familiar probe. Anonymous inputs continue to require measurement. The runner still charges a single program for its own descendants. The tests found no evidence that unrelated processes outside the sampled tree contributed.
+
+The parser is a heuristic. Different argument lists, pipeline operators and conditionals can share the same ordered program kinds. It cannot recover every operation hidden in dynamic shell code. Existing ambiguous records remain in force, including the observed head estimate. No automatic migration, reset or special exemption is applied. A real standalone measurement may still update that program through ordinary learning.
+
+### Repeat the proof
+
+Use a release CLI from 81cc92a as the first argument. The test runs one small worker at a time, checks which key actually learned its peak and scales just that private entry to 1 GiB. A peer reservation expires after about 1.5 s. The unknown-work case uses a peer measurement instead. Add `--observed` to replay 3,401,456,800 bytes when the Mac has enough room after the peer exits. Real memory pressure or inadequate room can extend admission waits.
+
+```sh
+python3 bench/prove-attribution.py /path/to/previous/headroom .build/release/headroom
+swiftc Sources/HeadroomCore/*.swift scripts/test-attribution.swift -o .build/test-attribution
+HEADROOM_STATE_DIR=$(mktemp -d) .build/test-attribution
+```
+
+| 1 GiB replay, time to start | Previous | Candidate |
+|---|---:|---:|
+| Standalone head after learning the group, median of three | 1,529 ms | 10 ms |
+| Same heavy group | 1,532 ms | 1,522 ms |
+| Pipeline containing a known heavy worker | 1,522 ms | 1,521 ms |
+| Standalone head with a legacy heavy record | 1,521 ms | 1,521 ms |
+| Unknown worker beside a small probe while a peer measures | 7 ms | 1,521 ms |
+
+The last four rows are individual safety checks. At the historical 3.4 GB estimate, the standalone comparison ranged from 1.53 to 8.05 s before and 6.2 to 9.2 ms after across three trials. The legacy record still waited 1.52 s. The historical estimate was close to the available budget, so the 1 GiB replay isolates the reservation more reliably. The regular wait suite also passed with zero swap pages during its runs.
